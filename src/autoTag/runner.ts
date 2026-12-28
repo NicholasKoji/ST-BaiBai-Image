@@ -1,5 +1,9 @@
 import { requestCompletion, requestViaMainApi, requestViaPreset } from '@/api/client';
-import { followsMvu, readPortraitSettings } from '@/state/portraitSettings';
+import { followsMvu, readPortraitSettings, portraitSession } from '@/state/portraitSettings';
+import { saveArchive } from '@/state/mvuSync';
+import {
+  ARCHIVE_KEY, attachArchive, buildArchive, finishArchive, previousArchive, translationInstruction, translationTasks,
+} from './mvuArchive';
 import { mvuProfiles, selectedPortraits, waitForSnapshot } from './mvu';
 import { alignPortraits, composePortrait, portraitReference, positionedPortraits } from './portraits';
 import { readBookMemory } from '@/autoTag/bookMemory';
@@ -410,7 +414,10 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     const lockedNames = lockedCharTagNames();
     // 纯本地渲染:建档由主请求在同一次输出里完成(changes 的 field="new")
     const anchors = resolveCharAnchors(entriesBefore, lockedNames);
-    const portraits = { config, people, locked: lockedNames };
+    const oldArchive = message.extra?.[ARCHIVE_KEY];
+    const archive = buildArchive(people, config, lockedNames, message.swipe_id ?? 0, previousArchive(context.chat, floor));
+    const tasks = translationTasks(archive);
+    const portraits = { config, people: attachArchive(people, archive), locked: lockedNames };
     // 单槽重写:协议强制「恰好 1 张」,并把该槽位当前提示词与其余槽位摘要带给模型
     // (锚住同一个画面、别抢别人的画面)。min/max 要同时覆盖 build 的规则文案与下面的
     // parse 校验,只改一处会自相矛盾。选段同理:恰好每组一张。
@@ -435,7 +442,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       promptOptions,
       memory,
       preparedTarget,
-      [anchors.text, portraitReference(portraits)].filter(Boolean).join('\n\n'),
+      [anchors.text, portraitReference(portraits), translationInstruction(tasks)].filter(Boolean).join('\n\n'),
       slot
         ? buildSlotTaskNote(rawSource, slot.seq)
         : focusGroups
@@ -553,7 +560,11 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     const effectiveOps = lockedNames.size
       ? planOps.filter(item => !lockedNames.has(item.op.name))
       : planOps;
+    finishArchive(archive, tasks, plan);
     const positioned = positionedPortraits(portraits, effectiveOps);
+    const syncArchive = !!snapshot && (archive.people.length > 0 || !!oldArchive)
+      && message.extra?.[ARCHIVE_KEY] === oldArchive
+      && JSON.stringify(config) === JSON.stringify(readPortraitSettings(context));
     const floorOps = effectiveOps.map(item => item.op);
     const previousDelta = readCharTagFloorDelta(message);
 
@@ -644,6 +655,9 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     }
     // 没有图片、没有角色变化、也没有旧楼层变化要清理时,保持原来的无写入早退。
     if (!plan.images.length && !floorOps.length && !previousDelta) {
+      if (syncArchive && getContext()?.getCurrentChatId() === chatId && getContext()?.chat[floor] === message) {
+        await saveArchive(context, floor, archive);
+      }
       if (opts.manual) toastr.info('模型认为本楼没有值得插图的画面', '柏宝绘');
       else console.debug(`[柏宝绘] 第 ${floor} 楼无需插图`);
       return;
@@ -675,6 +689,10 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       key: BBI_CHAR_EXTRA_KEY,
       value: makeCharTagFloorDelta(floorOps, swipeId ?? 0),
     };
+    const updates: MessageExtraUpdate[] = slot ? [] : [charDelta];
+    if (syncArchive) {
+      updates.push({ key: ARCHIVE_KEY, value: archive });
+    }
     const result = await applyMessageText(
       floor,
       currentText => {
@@ -730,24 +748,19 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       chatId,
       swipeId,
       message,
-      // 单槽不写法:本楼角色增量与其它槽位图片都不归它管,不传 extraUpdate 即保持原样。
-      // 选段在角色增量之外,还要把旧图的 slotSeq 跟着平移——与正文同一次写回,不留半态。
-      slot
-        ? undefined
-        : focusGroups
-          ? currentMessage => {
-              const updates = [charDelta];
-              const store = readStore(currentMessage);
-              const injection = focusState.injection;
-              if (store && injection) {
-                const next = remapSlotSeqs(store, markSwipeId, injection.seqMap, injection.newSeqs.length);
-                if (next !== store) updates.push({ key: BBI_IMAGE_EXTRA_KEY, value: next });
-              }
-              return updates;
-            }
-          : charDelta,
+      // 单槽也同步 MVU 档案，但从不覆盖原楼层的剧情变更。保存失败时和正文一起回滚。
+      currentMessage => {
+        const injection = focusState.injection;
+        const store = injection && readStore(currentMessage);
+        if (store && injection) {
+          const next = remapSlotSeqs(store, markSwipeId, injection.seqMap, injection.newSeqs.length);
+          if (next !== store) updates.push({ key: BBI_IMAGE_EXTRA_KEY, value: next });
+        }
+        return updates;
+      },
     );
     if (result === 'saved') {
+      if (syncArchive) portraitSession.revision++;
       if (slot) {
         toastr.success(`已重写第 ${slot.seq + 1} 张的提示词，正在按新提示词出图`, '柏宝绘');
         return;

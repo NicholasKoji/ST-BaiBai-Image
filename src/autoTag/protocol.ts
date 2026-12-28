@@ -41,6 +41,7 @@ export interface ImageInsertion {
 
 export interface ImagePlan {
   images: ImageInsertion[];
+  mvuTags?: unknown;
   /** AI 报告的角色库变更(建档/字段更新);调用方负责落库。 */
   changes: CharChange[];
 }
@@ -112,7 +113,7 @@ function jsonObjects(raw: string): string[] {
   return candidates;
 }
 
-function parseObject(raw: string): Record<string, unknown> {
+export function parseObject(raw: string): Record<string, unknown> {
   if (!raw.trim()) throw new Error('空回复');
   for (const candidate of jsonObjects(raw)) {
     try {
@@ -218,6 +219,7 @@ export function parseImagePlan(
 
   return {
     images: limitedImages,
+    ...(parsed.mvuTags ? { mvuTags: parsed.mvuTags } : {}),
     changes: parseChanges(parsed.changes, positions),
   };
 }
@@ -254,7 +256,7 @@ export function parseComicPlan(raw: string, segments: TargetSegment[]): ImagePla
   });
   images.sort((left, right) => left.sourceLine - right.sourceLine);
 
-  return { images, changes: parseChanges(parsed.changes, positions) };
+  return { images, changes: parseChanges(parsed.changes, positions), ...(parsed.mvuTags ? { mvuTags: parsed.mvuTags } : {}) };
 }
 
 /**

@@ -98,6 +98,7 @@ const preview = computed(() =>
     lines: [
       ...(p.aliases.length ? [['别名', p.aliases.join('、')]] : []),
       ...Object.entries(p.fields).map(([k, v]) => [labels[k as keyof typeof labels], v]),
+    ...(p.parts ?? []).map((d) => ['私密状态 / ' + d.part + ' / 外观描述', d.value]),
       ...Object.entries(p.outfit),
       ...(p.state ? [['当前状态', p.state]] : []),
       ...(p.details ?? []).map((d) => [d.field, d.value]),
@@ -155,6 +156,9 @@ const preview = computed(() =>
             {{ g.count === g.items.length ? '全不选' : '全选' }}
           </button>
         </summary>
+        <p v-if="g.name === '私密状态'" class="bbi-field-hint parts-hint">
+          勾选的外观描述按部位存入长期档案。当前状态只用于本楼写词。
+        </p>
         <label v-for="r in g.items" :key="r.key" class="item">
           <input
             type="checkbox"
@@ -205,6 +209,7 @@ const preview = computed(() =>
 .mvu-fields p {
   margin: 0;
 }
+.parts-hint { padding: 8px 10px; }
 .actions,
 .actions div,
 summary,

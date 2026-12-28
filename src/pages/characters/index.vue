@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import BbiSelect from '@/components/BbiSelect.vue';
 import PortraitPanel from './PortraitPanel.vue';
+import MvuArchivePanel from './MvuArchivePanel.vue';
+import { latestPortraits } from '@/state/mvuSync';
+import { archiveForEntry, archiveField } from '@/autoTag/mvuArchive';
 import BbiTextarea from '@/components/BbiTextarea.vue';
 import ConfirmDialog from '@/components/ConfirmDialog.vue';
 import Icon from '@/components/Icon.vue';
@@ -101,11 +104,30 @@ const globalNameSet = computed(() => new Set(globalCharTagLib.entries.map(entry 
  * 本聊天基线里的(含覆盖全局的同名条目)+ 非全局的(AI 楼层建档等)。
  * 纯全局条目只出现在全局分区。
  */
-const chatEntries = computed(() =>
-  charTagLib.entries.filter(
+const chatEntries = computed(() => {
+  const entries = charTagLib.entries.filter(
     entry => charTagBaseNames.has(entry.name) || !globalNameSet.value.has(entry.name),
-  ),
-);
+  );
+  // MVU 可以在 AI 第一次建档前提供角色，不能把这些资料写成手动底档或提升到全局。
+  const known = new Set(entries.map(e => linkedPerson(e)?.name ?? e.name));
+  for (const p of latestPortraits.value.archive.people) {
+    if (!known.has(p.name)) entries.push({
+      name: p.name, fields: emptyCharFields(), raw: '', nl: '', desc: '', source: 'ai', history: [],
+    });
+  }
+  return entries;
+});
+function linkedPerson(entry: CharTagEntry) {
+  return archiveForEntry(latestPortraits.value.archive, entry);
+}
+const linkedDraft = computed(() => {
+  if (editingScope.value !== 'chat' || !editingName.value) return;
+  const entry = chatEntries.value.find(e => e.name === editingName.value);
+  return entry && linkedPerson(entry);
+});
+const editingBase = computed(() => findCharTag(editingName.value ?? ''));
+const hasBase = computed(() => editingScope.value === 'global' || !!editingBase.value);
+const initialDraft = ref('');
 
 /** 是否整串模式:有 raw 且没有字段。 */
 const draftIsRaw = computed(
@@ -125,10 +147,12 @@ const editingHistory = computed<CharTagChangeRecord[]>(() => {
 });
 
 /** 卡片上的字段 chips:有字段用字段,整串模式回退 raw 文本(模板里分支)。 */
-function chipsOf(entry: CharTagEntry): { label: string; value: string }[] {
+function chipsOf(entry: CharTagEntry, linked = false): { label: string; value: string }[] {
   const chips: { label: string; value: string }[] = [];
+  const person = linked && linkedPerson(entry);
   for (const f of CHAR_TAG_FIELDS) {
-    const value = entry.fields[f]?.trim() || (f === 'age' ? ageOf(entry.nl) : '');
+    const current = (person && archiveField(person, f)) || entry.fields[f]?.trim() || (f === 'age' ? ageOf(entry.nl) : '');
+    const value = f === 'age' && /^\d+$/.test(current) ? current + ' 岁' : current;
     if (value) chips.push({ label: CHAR_TAG_FIELD_LABELS[f], value });
   }
   return chips;
@@ -145,6 +169,7 @@ function openEntry(entry: CharTagEntry, scope: Scope) {
     nl: entry.nl,
   };
   draftSource.value = entry.source;
+  initialDraft.value = JSON.stringify(draft.value);
   draftDesc.value = entry.desc;
   historyOpen.value = false;
 }
@@ -288,6 +313,7 @@ function markManual() {
 function confirmEntry() {
   const d = draft.value;
   if (!d) return;
+  if (editingName.value && JSON.stringify(d) === initialDraft.value) return closeEntry();
   const name = d.name.trim();
   if (!name) {
     toastr.warning('角色名不能为空', '柏宝绘');
@@ -425,7 +451,7 @@ function confirmRollback() {
 }
 
 function sourceLabel(entry: CharTagEntry): string {
-  return entry.source === 'book' ? '柏宝书' : entry.source === 'ai' ? 'AI 维护' : '手动';
+  return entry.source === 'book' ? '柏宝书建档' : entry.source === 'ai' ? 'AI 更新' : '手动编辑';
 }
 </script>
 
@@ -585,7 +611,7 @@ function sourceLabel(entry: CharTagEntry): string {
       <div class="bbi-fold-wrap" :class="{ 'is-collapsed': !chatShown }">
         <div class="bbi-fold-inner">
           <p class="bbi-field-hint">
-            仅当前聊天生效:柏宝书角色自动建档,AI 随剧情报告永久变化;可查看历史并回滚。
+            MVU 联动时优先使用勾选的长期外貌。底档标记表示上次编辑来源，手动编辑后 AI 仍可更新。
           </p>
           <ul v-if="chatEntries.length" class="bbi-char-grid">
           <li v-for="entry in chatEntries" :key="entry.name" class="bbi-char-card">
@@ -595,9 +621,9 @@ function sourceLabel(entry: CharTagEntry): string {
                 <span class="bbi-char-pills">
                   <span
                     class="bbi-char-pill"
-                    :class="{ 'is-book': entry.source === 'book', 'is-ai': entry.source === 'ai' }"
+                    :class="{ 'is-book': entry.source === 'book', 'is-ai': entry.source === 'ai' || linkedPerson(entry) }"
                   >
-                    {{ sourceLabel(entry) }}
+                    {{ linkedPerson(entry) ? 'MVU 联动' : sourceLabel(entry) }}
                   </span>
                   <span v-if="globalNameSet.has(entry.name)" class="bbi-char-pill is-override" title="与全局库同名,当前聊天以本条为准">
                     覆盖全局
@@ -611,8 +637,8 @@ function sourceLabel(entry: CharTagEntry): string {
                   </span>
                 </span>
               </span>
-              <span v-if="chipsOf(entry).length" class="bbi-char-chips">
-                <span v-for="chip in chipsOf(entry)" :key="chip.label" class="bbi-chip" :title="chip.label">
+              <span v-if="chipsOf(entry, true).length" class="bbi-char-chips">
+                <span v-for="chip in chipsOf(entry, true)" :key="chip.label" class="bbi-chip" :title="chip.label">
                   {{ chip.value }}
                 </span>
               </span>
@@ -672,9 +698,11 @@ function sourceLabel(entry: CharTagEntry): string {
         </label>
         <span class="bbi-field-hint">按这个名字去正文和柏宝书角色参考里匹配;AI 引用时也用它(@角色名)。改名不会自动跟随。</span>
 
+        <MvuArchivePanel v-if="linkedDraft" :key="linkedDraft.name" :person="linkedDraft" :floor="latestPortraits.floor" />
         <div class="bbi-modal-field">
-          <span class="bbi-modal-label">外貌字段</span>
-          <details v-for="(group,i) in FIELD_GROUPS" :key="group.name" :open="i === 0" class="field-group">
+          <span class="bbi-modal-label">{{ linkedDraft ? '备用底档 · ' + (editingBase ? sourceLabel(editingBase) : '尚未建立') : '外貌字段' }}</span>
+          <span v-if="linkedDraft" class="bbi-field-hint">未勾选或退出联动时使用下方底档。要覆盖联动值，可在手动精调中锁定字段。</span>
+          <details v-for="(group,i) in FIELD_GROUPS" :key="group.name" :open="i === 0 && !linkedDraft" class="field-group">
             <summary>{{ group.name }} · {{ group.fields.filter(f => draft?.fields[f]).length }}</summary>
           <div class="bbi-char-form">
             <label
@@ -721,7 +749,7 @@ function sourceLabel(entry: CharTagEntry): string {
         </label>
 
         <div class="bbi-char-preview">
-          <span class="bbi-field-label">最终 tag 预览</span>
+          <span class="bbi-field-label">{{ linkedDraft ? '备用底档 tag 预览' : '最终 tag 预览' }}</span>
           <code class="bbi-char-preview-tag">{{ previewTag || '(空)' }}</code>
           <span v-if="draftIsRaw" class="bbi-char-preview-mode">整串模式</span>
         </div>
@@ -751,12 +779,12 @@ function sourceLabel(entry: CharTagEntry): string {
         </div>
 
         <footer class="bbi-modal-foot">
-          <button v-if="editingName" class="bbi-btn bbi-btn-danger" type="button" @click="askRemove">
+          <button v-if="editingName && hasBase" class="bbi-btn bbi-btn-danger" type="button" @click="askRemove">
             <Icon name="trash" /> 删除
           </button>
           <span class="bbi-modal-foot-spacer"></span>
           <button
-            v-if="editingName && editingScope === 'chat'"
+            v-if="editingName && hasBase && editingScope === 'chat'"
             class="bbi-btn"
             type="button"
             title="把当前外貌快照进全局库,所有聊天生效;本聊天副本与变更记录将清除"
@@ -1032,6 +1060,9 @@ function sourceLabel(entry: CharTagEntry): string {
   overflow: hidden;
 }
 .bbi-chip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-family: var(--bbi-font-mono);
   font-size: 11px;
   padding: 3px 9px;

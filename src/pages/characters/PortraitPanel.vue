@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { getContext } from '@/st/context';
 import {
   ageOf,
   charTagLib,
@@ -16,7 +15,8 @@ import {
   type PortraitMode,
   type PortraitSettings,
 } from '@/state/portraitSettings';
-import { latestMvuFloor, readMvuSnapshot, mvuProfiles, selectedPortraits } from '@/autoTag/mvu';
+import { latestPortraits as latest, syncPortraits, syncing } from '@/state/mvuSync';
+import { attachArchive } from '@/autoTag/mvuArchive';
 import MvuFields from './MvuFields.vue';
 import { composePortrait } from '@/autoTag/portraits';
 
@@ -35,16 +35,6 @@ const modes = [
 ] as const;
 const cfg = computed(() => session.settings);
 const linked = computed(() => followsMvu(cfg.value));
-const refresh = ref(0);
-const latest = computed(() => {
-  void session.revision;
-  void refresh.value;
-  const ctx = getContext();
-  const floor = linked.value && ctx ? latestMvuFloor(ctx) : -1;
-  const data = ctx && floor >= 0 ? readMvuSnapshot(ctx, floor) : null;
-  const profiles = mvuProfiles(data, cfg.value);
-  return { floor, profiles, people: selectedPortraits(profiles) };
-});
 const names = computed(() => [
   ...new Set([
     ...charTagLib.entries.map((p) => p.name),
@@ -71,7 +61,7 @@ const example = computed(() => {
 const sample = computed(
   () =>
     composePortrait({ name: person.value, tag: '', nl: '' }, charTagLib.entries, {
-      people: latest.value.people,
+      people: attachArchive(latest.value.people, latest.value.archive),
       config: cfg.value,
       locked: lockedCharTagNames(),
     }).tag,
@@ -155,8 +145,12 @@ function pin(key: CharTagField, raw: string) {
             ? '第 ' + latest.floor + ' 楼 · 识别到 ' + latest.profiles.length + ' 人'
             : '未识别到人物，沿用自动档案'
         }}</strong>
-        <button type="button" class="bbi-btn bbi-btn-sm" @click="refresh++">刷新</button>
+        <button type="button" class="bbi-btn bbi-btn-sm" @click="session.revision++">刷新</button>
       </div>
+      <button v-if="latest.profiles.length" type="button" class="bbi-btn bbi-btn-sm"
+        :disabled="syncing || !latest.archive.people.length" @click="syncPortraits()">
+        立即同步全部角色 · 本地
+      </button>
       <MvuFields
         v-if="latest.profiles.length"
         :key="session.chatId"

@@ -44,18 +44,22 @@ export function positionedPortraits(ctx: PortraitContext, ops: PositionedCharOp[
 }
 
 export function mvuReference(people: Portrait[], locked: ReadonlySet<string>) {
-  return people.map((p) => (locked.has(p.name) ? { ...p, fields: {} } : p));
+  return people.map((p) => (locked.has(p.name) ? { ...p, fields: {}, parts: undefined, tags: undefined } : p));
 }
 
 export function portraitReference({ people, config, locked }: PortraitContext): string {
   const pins = config.mode === 'manual' ? config.pins.filter((p) => !locked.has(p.name)) : [];
   const active = mvuReference(people, locked);
   return [
-    '【人物外貌补充规则】只依据明确资料建档，缺失信息不猜。已有档案缺少明确的长期特征时也可用 changes 补齐，变化按正文位置生效。不把镜头状态、换装或表情写入长期档案。',
+    '【人物外貌补充规则】只依据明确资料建档，缺失信息不猜。已有档案的永久变化按正文位置生效。不把镜头状态、换装或表情写入长期档案。',
     'fields 可用键 ' +
       CHAR_TAG_FIELDS.map((f) => f + '=' + CHAR_TAG_FIELD_LABELS[f]).join('、') +
       '。age 是实际年龄数字，apparentAge 是设定明确的外观年龄，height 厘米，weight 公斤。保留别名原文，其余外貌写简短英文 tag。每个人的年龄、脸型、体态和气质只描述在自己的人物栏，勿串人。',
     pins.length ? '以下字段由用户锁定，优先于其他描述，不得改写。' + JSON.stringify(pins) : '',
+    active.some((p) => p.parts?.length)
+      ? 'parts 是已选的分部位固定外观，tag 是对应译词。只在镜头确实可见时参考对应部位，不改变取景或穿着。不得混入通用外貌、nl 档案或 changes。details 中的当前状态只管本楼，不得改写 parts。'
+      : '',
+    active.length ? '快照 fields 中的长期外貌由插件独立同步，tags 为已有译词。手动锁定优先。不要为同步而重复上报 changes，只有剧情明确发生的永久变化才上报。' : '',
     active.some((p) => p.details?.length)
       ? 'details 是用户选中的本楼补充资料。只提炼与当前画面相关的可见细节，结合语境表达为各自的外貌、衣着、神态或动作。不要照抄字段名、心理活动或数值，不写入长期档案。'
       : '',
@@ -158,7 +162,7 @@ const cues: [RegExp, string][] = [
   [/棕色眼睛|棕瞳/, 'brown eyes'],
   [/偏文弱|略显文弱/, 'slight build'],
 ];
-function translated(field: CharTagField, v: string) {
+export function translated(field: CharTagField, v: string) {
   const tag = sexTag(fieldTag(field, clean(v)));
   if (/[<>]/.test(tag)) return '';
   if (!/[\u3400-\u9fff]/.test(tag)) return tag;
@@ -244,7 +248,7 @@ export function composePortrait(
       live &&
       /[\u3400-\u9fff]/.test(live) &&
       !['age', 'apparentAge', 'sex', 'height', 'weight'].includes(f)
-        ? input.visual?.[f]
+        ? record?.tags?.[f] || input.visual?.[f]
         : '';
     if (pin || live) {
       for (const old of [stored, ...(pin ? [live] : [])]) {

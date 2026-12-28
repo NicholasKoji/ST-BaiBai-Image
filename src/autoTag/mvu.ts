@@ -59,6 +59,9 @@ export interface Portrait {
   outfit: Record<string, string>;
   state?: string;
   details?: { field: string; value: string }[];
+  /** 按部位存放固定外观，不与当前状态或通用人物 tag 混用。 */
+  parts?: { part: string; value: string; tag?: string }[];
+  tags?: FieldValues;
 }
 
 function row(value: unknown): Row {
@@ -154,7 +157,7 @@ export interface MvuItem {
   path: string[];
   value: string;
   enabled: boolean;
-  kind: 'name' | 'alias' | 'appearance' | 'wear' | 'state' | 'detail';
+  kind: 'name' | 'alias' | 'appearance' | 'wear' | 'state' | 'detail' | 'part';
   field?: CharTagField;
 }
 export interface MvuProfile {
@@ -183,6 +186,10 @@ function classify(path: string[], cfg: MvuSelection): Pick<MvuItem, 'kind' | 'fi
   const key = keys.at(-1)!;
   const direct = keys.length === 1;
   const basic = direct || (keys.length === 2 && basicKeys.includes(top));
+  if (top === '私密状态' && keys.length === 3 && key === '外观描述')
+    return { kind: 'part', enabled: false };
+  if (appearanceKeys.includes(top) && keys.length === 2 && key === '罩杯')
+    return { kind: 'appearance', field: 'measurements', enabled: false };
   if (basic && nameKeys.includes(key)) return { kind: 'name', enabled: true };
   if (basic && aliasKeys.includes(key)) return { kind: 'alias', enabled: true };
   if (basic || (keys.length === 2 && appearanceKeys.includes(top))) {
@@ -287,8 +294,10 @@ export function selectedPortraits(profiles: MvuProfile[]): Portrait[] {
         if (value !== name) aliases.add(value);
       } else if (item.kind === 'alias') {
         for (const alias of splitAliases(value)) aliases.add(alias);
+      } else if (item.kind === 'part') {
+        (person.parts ??= []).push({ part: item.path[1], value });
       } else if (item.field && !person.fields[item.field]) {
-        const val = item.field === 'age' ? ageOf(value) : value;
+        const val = item.field === 'age' ? ageOf(value) : key === '罩杯' ? '罩杯 ' + value : value;
         if (val) person.fields[item.field] = val;
       } else if (item.kind === 'wear' && !person.outfit[key]) {
         person.outfit[key] = value;
