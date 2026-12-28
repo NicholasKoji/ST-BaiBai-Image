@@ -7,7 +7,7 @@ import BbiTextarea from '@/components/BbiTextarea.vue';
 import Icon from '@/components/Icon.vue';
 import ModalMask from '@/components/ModalMask.vue';
 import { fullNegativePrompt, fullPositivePrompt, characterCaption, naiSupportsCharacterPrompts } from '@/backends/nai';
-import { composePortrait, sourceLabels } from '@/autoTag/portraits';
+import { alignPortraits, composePortrait, sourceLabels } from '@/autoTag/portraits';
 import { ageOf, charTagsBeforeFloor, lockedCharTagNames } from '@/state/charTags';
 import { getContext } from '@/st/context';
 import { portraitsFrom, readMvuSnapshot } from '@/autoTag/mvu';
@@ -142,7 +142,7 @@ const preview = computed(() => {
   };
 });
 
-// 旧图只在点击后更新草稿；同楼内可能有永久变化，保留原图的其余外貌和动作。
+// 旧图只在点击后更新草稿。不重新生成剧情，不修改档案。
 function fillAge() {
   const ctx = getContext();
   if (!ctx || ctx.getCurrentChatId() !== props.chatId) return;
@@ -161,7 +161,15 @@ function fillAge() {
     c.trace = (c.trace ?? 'u'.repeat(c.tag.split(',').length - 1)) + (updated.trace?.[i] ?? 'f');
     changed++;
   }
-  if (!changed) toastr.info('没有缺失年龄，或本楼档案中没有匹配的年龄。', '柏宝绘');
+  const next = alignPortraits(characters.value.filter(c => c.name.trim() && c.tag.trim()));
+  let i = 0;
+  characters.value = characters.value.map(c => {
+    if (!c.name.trim() || !c.tag.trim()) return c;
+    const updated = next[i++];
+    if (updated !== c) changed++;
+    return updated;
+  });
+  if (!changed) toastr.info('没有可补齐的年龄或需要校准的描述。', '柏宝绘');
 }
 
 function sameCharacters(a: ImageCharacterPrompt[], b: ImageCharacterPrompt[]): boolean {
@@ -451,7 +459,7 @@ onBeforeUnmount(() => {
       <details v-if="preview" class="nai-preview">
         <summary>最终发送预览 · {{ preview.cast.length }} 人</summary>
         <p class="bbi-field-hint">{{ preview.model }} · 当前方案与草稿。人物栏单独发送，来源标记仅本地显示。</p>
-        <button v-if="preview.supports && characters.length" type="button" class="bbi-btn bbi-btn-sm" @click="fillAge">从本楼档案补齐缺失年龄</button>
+        <button v-if="preview.supports && characters.length" type="button" class="bbi-btn bbi-btn-sm" @click="fillAge">补齐年龄并校准脸型</button>
         <h4>正向 · 全局画面</h4>
         <p>{{ preview.base }}</p>
         <p v-if="!preview.supports && characters.length">当前模型不发送独立人物栏。</p>

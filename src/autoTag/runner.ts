@@ -1,7 +1,7 @@
 import { requestCompletion, requestViaMainApi, requestViaPreset } from '@/api/client';
 import { followsMvu, readPortraitSettings } from '@/state/portraitSettings';
 import { portraitsFrom, waitForSnapshot } from './mvu';
-import { composePortrait, portraitReference, positionedPortraits } from './portraits';
+import { alignPortraits, composePortrait, portraitReference, positionedPortraits } from './portraits';
 import { readBookMemory } from '@/autoTag/bookMemory';
 import {
   applyPositionedCharRefs,
@@ -622,7 +622,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       }
       if (profile.naiCharPrompts && image.characters.length) {
         const entries = entriesAtPosition(anchors.entries, effectiveOps, image.sourceLine, lockedNames);
-        image.characters = image.characters.map(c => composePortrait(c, entries, positioned));
+        image.characters = alignPortraits(image.characters.map(c => composePortrait(c, entries, positioned)));
       } else {
         for (const c of image.characters) delete c.visual;
       }

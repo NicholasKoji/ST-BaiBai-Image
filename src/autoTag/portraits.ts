@@ -17,7 +17,14 @@ export interface PortraitContext {
   config: PortraitSettings;
   locked: ReadonlySet<string>;
 }
-export const sourceLabels = { p: '手动锁定', m: 'MVU', f: '角色档案', t: 'MVU 译写', a: '画面 AI' };
+export const sourceLabels = {
+  p: '手动锁定',
+  m: 'MVU',
+  f: '角色档案',
+  t: 'MVU 译写',
+  a: '画面 AI',
+  d: '年龄对比',
+};
 type Source = keyof typeof sourceLabels;
 
 // MVU 记录的是段尾状态。若本楼有明确的字段变化，由已按位置重放的档案决定，不提前套用段尾外貌。
@@ -65,6 +72,59 @@ const clean = (s: string) =>
     .replace(/\s+/g, ' ')
     .trim();
 const tagKey = (s: string) => clean(s).toLowerCase().replaceAll('_', ' ');
+
+// Only reconcile explicit shape labels in a subject's own caption. Do not treat
+// expressions ("round eyes", "smiling face") or general features as face shapes.
+const faceShape =
+  /\b(?:oval|oblong|round|square|heart[- ]shaped|diamond[- ]shaped|triangular|v[- ]shaped|rectangular) face\b/i;
+const facePriority: Record<string, number> = { p: 5, m: 4, t: 3, f: 2, a: 1, u: 0 };
+
+/** 仅处理同一张图里已出现的人。旧图也可在编辑器显式应用，不改人物库。 */
+export function alignPortraits(cast: ImageCharacterPrompt[]): ImageCharacterPrompt[] {
+  const ages = cast.map((c) => {
+    if (/\blooks\b/i.test(c.tag)) return 0; // 尊重独立的外观年龄
+    return Number(ageOf(c.tag) || ageOf(c.nl));
+  });
+  const youngestAdult = Math.min(...ages.filter((n) => n >= 18));
+  return cast.map((c, index) => {
+    const tags = c.tag.split(',').map((tag, i) => ({ text: tag.trim(), source: c.trace?.[i] ?? 'u' }));
+    const shapes = tags.filter((t) => faceShape.test(tagKey(t.text)));
+    const chosen = shapes.sort((a, b) => facePriority[b.source] - facePriority[a.source])[0];
+    let nl = c.nl;
+    if (chosen) {
+      const shape = tagKey(chosen.text).match(faceShape)![0];
+      nl = nl
+        .replace(faceShape, shape)
+        .replace(/\ban (?=heart-shaped face|round face|square face)/i, (m) => (m[0] === 'A' ? 'A ' : 'a '));
+      for (const t of shapes) {
+        if (t !== chosen) t.text = tagKey(t.text).replace(faceShape, '').trim();
+      }
+    }
+    // 同框成年人的年龄相差至少十岁时，补充可见的成熟感。保留自定义年轻外貌，
+    // 不把三十岁写成中年，也不添加胡须、皱纹等永久设定。
+    const age = ages[index];
+    if (
+      age >= 30 &&
+      age - youngestAdult >= 10 &&
+      !/\b(?:youthful|baby[- ]?face[d]?|looks young|mature facial features)\b/i.test(c.tag + ' ' + nl)
+    ) {
+      const at = tags.findIndex((t) => ageOf(t.text) === String(age));
+      const additions = ['mature facial features', 'defined facial contours'].filter(
+        (word) => !tags.some((t) => tagKey(t.text) === word),
+      );
+      tags.splice(at < 0 ? tags.length : at + 1, 0, ...additions.map((text) => ({ text, source: 'd' })));
+      if (nl)
+        nl =
+          nl.trimEnd().replace(/([^.!?])$/, '$1.') +
+          ' The face shows clear adult maturity, with defined cheekbones and subtle contours around the eyes.';
+    }
+    const kept = tags.filter((t) => t.text);
+    const tag = kept.map((t) => t.text).join(', ');
+    if (tag === c.tag && nl === c.nl) return c;
+    return { ...c, tag, nl, trace: kept.map((t) => t.source).join('') };
+  });
+}
+
 function sexTag(s: string) {
   return s
     .replace(/^(?:\d+\s*boys?|male|男|男性)$/i, 'boy')

@@ -7,7 +7,13 @@ import { effectiveNai } from '@/state/settings';
 import { parseImagePlan } from './protocol';
 import { entriesAtPosition } from './charAnchors';
 import { portraitsFrom } from './mvu';
-import { composePortrait, positionedPortraits, portraitReference, type PortraitContext } from './portraits';
+import {
+  alignPortraits,
+  composePortrait,
+  positionedPortraits,
+  portraitReference,
+  type PortraitContext,
+} from './portraits';
 
 const entries = normalizeCharTagStore({
   version: 3,
@@ -37,6 +43,40 @@ const auto: PortraitContext = { config: readPortraitSettings(null), people: [], 
 const linked: PortraitContext = { ...auto, people, config: { ...auto.config, mode: 'mvu' } };
 const input = (name: string) => ({ name, tag: 'short black hair, standing', nl: 'Standing.' });
 describe('portrait composition', () => {
+  it('resolves conflicting face shapes in tags and prose without losing other details', () => {
+    const [a, b] = alignPortraits([
+      {
+        name: 'A',
+        tag: 'heart-shaped face, gentle eyes, oval face, smile',
+        trace: 'mmaa',
+        nl: 'An oval face with a smile.',
+      },
+      { name: 'B', tag: 'oval face, round face, round eyes', trace: 'mpa', nl: 'Soft oval face.' },
+    ]);
+    expect(a).toMatchObject({
+      tag: 'heart-shaped face, gentle eyes, smile',
+      trace: 'mma',
+      nl: 'A heart-shaped face with a smile.',
+    });
+    expect(b).toMatchObject({ tag: 'round face, round eyes', trace: 'pa', nl: 'Soft round face.' });
+  });
+  it('adds a single maturity cue for a visible adult age gap, preserving explicit looks and tag-only mode', () => {
+    const young = { name: 'A', tag: 'boy, 18 years old', nl: '' };
+    const adult = { name: 'B', tag: 'boy, 32 years old, gentle eyes', nl: 'He wears glasses.' };
+    const specific = { name: 'C', tag: 'girl, 41 years old, looks 25 years old', nl: '' };
+    const cast = alignPortraits([young, adult, specific]);
+    expect(cast[0]).toEqual(young);
+    expect(cast[1].tag).toContain('mature facial features');
+    expect(cast[1].trace).toBe('uuddu');
+    expect(cast[1].nl).toContain('He wears glasses.');
+    expect(cast[2]).toEqual(specific);
+    expect(alignPortraits(cast)).toEqual(cast);
+    expect(alignPortraits([adult])).toEqual([adult]);
+    expect(alignPortraits([young, { ...adult, nl: '' }])[1].nl).toBe('');
+    expect(alignPortraits([young, { ...adult, tag: adult.tag + ', youthful face' }])[1].tag).not.toContain(
+      'mature facial features',
+    );
+  });
   it('keeps 3 independent subjects and their ages all the way into NAI V5', () => {
     const image = parseImagePlan(
       JSON.stringify({
