@@ -16,12 +16,17 @@ import {
   type PortraitMode,
   type PortraitSettings,
 } from '@/state/portraitSettings';
-import { latestMvuFloor, readMvuSnapshot, portraitsFrom } from '@/autoTag/mvu';
+import { latestMvuFloor, readMvuSnapshot, mvuProfiles, selectedPortraits } from '@/autoTag/mvu';
+import MvuFields from './MvuFields.vue';
 import { composePortrait } from '@/autoTag/portraits';
 
 const modes = [
   { id: 'auto', label: '全自动', help: '沿用自动建档，按每张图的出场人物补齐年龄与固定外貌。' },
-  { id: 'mvu', label: 'MVU 联动', help: '按目标楼层读取人物、年龄与外貌。缺少快照时沿用自动档案。' },
+  {
+    id: 'mvu',
+    label: 'MVU 联动',
+    help: '勾选要交给写词模型的资料。每次按目标楼层取值，缺少快照时沿用角色档案。',
+  },
   {
     id: 'manual',
     label: '手动精调',
@@ -37,7 +42,8 @@ const latest = computed(() => {
   const ctx = getContext();
   const floor = linked.value && ctx ? latestMvuFloor(ctx) : -1;
   const data = ctx && floor >= 0 ? readMvuSnapshot(ctx, floor) : null;
-  return { floor, people: portraitsFrom(data, cfg.value.outfit, cfg.value.state) };
+  const profiles = mvuProfiles(data, cfg.value);
+  return { floor, profiles, people: selectedPortraits(profiles) };
 });
 const names = computed(() => [
   ...new Set([
@@ -136,60 +142,28 @@ function pin(key: CharTagField, raw: string) {
     <p class="bbi-field-hint">
       {{ session.chatId ? modes.find((m) => m.id === cfg.mode)?.help : '打开聊天后可切换外貌来源。' }}
     </p>
-    <div v-if="cfg.mode !== 'auto'" class="options">
-      <label v-if="cfg.mode === 'manual'"
+    <div v-if="cfg.mode === 'manual'" class="options">
+      <label
         ><input type="checkbox" :checked="cfg.follow" @change="update({ follow: !cfg.follow })" />联动
         MVU</label
       >
-      <template v-if="linked">
-        <label
-          ><input
-            type="checkbox"
-            :checked="cfg.outfit"
-            @change="update({ outfit: !cfg.outfit })"
-          />穿着与配饰</label
-        >
-        <label
-          ><input
-            type="checkbox"
-            :checked="cfg.state"
-            @change="update({ state: !cfg.state })"
-          />当前状态</label
-        >
-      </template>
     </div>
     <template v-if="linked">
       <div class="summary">
         <strong>{{
-          latest.people.length
-            ? '第 ' + latest.floor + ' 楼 · 识别到 ' + latest.people.length + ' 人'
+          latest.profiles.length
+            ? '第 ' + latest.floor + ' 楼 · 识别到 ' + latest.profiles.length + ' 人'
             : '未识别到人物，沿用自动档案'
         }}</strong>
         <button type="button" class="bbi-btn bbi-btn-sm" @click="refresh++">刷新</button>
       </div>
-      <details v-for="p in latest.people" :key="p.name" class="row">
-        <summary>
-          {{ p.name }}
-          <span>{{
-            [p.fields.age && p.fields.age + ' 岁', p.fields.height].filter(Boolean).join(' · ')
-          }}</span>
-        </summary>
-        <dl>
-          <template v-for="(v, k) in p.fields" :key="k"
-            ><dt>{{ labels[k] }}</dt>
-            <dd>{{ v }}</dd></template
-          >
-          <template v-for="(v, k) in p.outfit" :key="k"
-            ><dt>{{ k }}</dt>
-            <dd>{{ v }}</dd></template
-          >
-          <template v-if="p.state"
-            ><dt>当前状态</dt>
-            <dd>{{ p.state }}</dd></template
-          >
-        </dl>
-      </details>
-      <p class="bbi-field-hint">展开查看识别结果。选中的资料会发给写词模型，仅读取，不改动变量。</p>
+      <MvuFields
+        v-if="latest.profiles.length"
+        :key="session.chatId"
+        :profiles="latest.profiles"
+        :choices="cfg.choices"
+        @change="update({ choices: $event })"
+      />
     </template>
     <template v-if="cfg.mode === 'manual'">
       <p v-if="!names.length" class="bbi-field-hint">先添加本聊天角色，或开启 MVU 联动。</p>
@@ -294,33 +268,6 @@ function pin(key: CharTagField, raw: string) {
 }
 .summary {
   justify-content: space-between;
-}
-.row {
-  border-bottom: 1px solid var(--bbi-line);
-  font-size: 13px;
-}
-summary {
-  cursor: pointer;
-  padding: 5px 0 10px;
-  font-weight: 600;
-}
-summary span {
-  float: right;
-  font-weight: 400;
-  color: var(--bbi-ink-muted);
-}
-dl {
-  display: grid;
-  grid-template-columns: 6em minmax(0, 1fr);
-  gap: 5px;
-  margin: 0 0 12px;
-}
-dt {
-  color: var(--bbi-ink-muted);
-}
-dd {
-  margin: 0;
-  overflow-wrap: anywhere;
 }
 .pair {
   grid-template-columns: repeat(2, minmax(0, 1fr));

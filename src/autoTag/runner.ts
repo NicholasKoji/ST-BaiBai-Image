@@ -1,6 +1,6 @@
 import { requestCompletion, requestViaMainApi, requestViaPreset } from '@/api/client';
 import { followsMvu, readPortraitSettings } from '@/state/portraitSettings';
-import { portraitsFrom, waitForSnapshot } from './mvu';
+import { mvuProfiles, selectedPortraits, waitForSnapshot } from './mvu';
 import { alignPortraits, composePortrait, portraitReference, positionedPortraits } from './portraits';
 import { readBookMemory } from '@/autoTag/bookMemory';
 import {
@@ -397,8 +397,9 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     const snapshot = followsMvu(config)
       ? await waitForSnapshot(context, floor, controller.signal, opts.previousMvu, opts.manual ? 1000 : 8000)
       : null;
-    const people = portraitsFrom(snapshot, config.outfit, config.state);
-    if (followsMvu(config) && !people.length) {
+    const profiles = mvuProfiles(snapshot, config);
+    const people = selectedPortraits(profiles);
+    if (followsMvu(config) && !profiles.length) {
       toastr.warning('本楼暂无可识别的 MVU 人物，已用角色档案继续。', '柏宝绘');
     }
     const memory = readBookMemory(floor, context.chat[floor]?.mes ?? '', context.name1);

@@ -58,6 +58,7 @@ export interface Portrait {
   fields: FieldValues;
   outfit: Record<string, string>;
   state?: string;
+  details?: { field: string; value: string }[];
 }
 
 function row(value: unknown): Row {
@@ -66,11 +67,10 @@ function row(value: unknown): Row {
 
 function text(value: unknown): string {
   if (Array.isArray(value)) value = value[0]; // 兼容 [值, 说明]
-  if (typeof value !== 'string' && typeof value !== 'number') return '';
+  if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') return '';
   const s = String(value)
     .replace(/[<>\r\n]/g, ' ')
-    .trim()
-    .slice(0, 180);
+    .trim();
   return /^(?:-1|未知|不详|不适用|未设定|null|unknown)$/i.test(s) ? '' : s;
 }
 const visual: Partial<Record<CharTagField, string[]>> = {
@@ -137,50 +137,120 @@ export function splitAliases(value = '') {
     .filter(Boolean);
 }
 
-/** 只接受人物容器中明确列出的可视字段，不遍历或转发整个 stat_data。 */
-export function portraitsFrom(data: Row | null, withOutfit = true, withState = false): Portrait[] {
-  if (!data) return [];
-  const result: Portrait[] = [];
-  function take(raw: unknown, key = '') {
-    const p = row(raw);
-    if (p.启用 === false || p.enabled === false || !Object.keys(p).length) return;
-    const base = { ...p, ...row(p.基础信息 ?? p.基本信息 ?? p.基础资料 ?? p.basic ?? p.profile) };
-    const name = grab(base, ['姓名', '名字', '名称', 'name']) || (/^\d+$/.test(key) ? '' : text(key));
-    if (!name) return;
-    const looks = { ...base, ...row(p.外貌 ?? p.外观 ?? p.appearance ?? p.相貌) };
-    const fields: FieldValues = {};
-    for (const [field, labels] of Object.entries(visual)) {
-      let val = grab(looks, [...labels, field]);
-      if (field === 'age') val = ageOf(val);
-      if (val) fields[field as CharTagField] = val;
-    }
-    if (!fields.features) {
-      const value = grab(p, ['外貌', '外观', 'appearance']);
-      if (value) fields.features = value;
-    }
-    const outfit: Record<string, string> = {};
-    if (withOutfit) {
-      const wear = p.穿着 ?? p.衣着 ?? p.服装 ?? p.outfit ?? p.clothing;
-      if (text(wear)) outfit.穿着 = text(wear);
-      for (const label of clothes) {
-        const value = text(row(wear)[label]);
-        if (value) outfit[label] = value;
-      }
-    }
-    if (!Object.keys(fields).length && !Object.keys(outfit).length) return;
-    const aliases = [
-      ...new Set([text(key), ...splitAliases(name), ...splitAliases(grab(base, ['别名', '昵称', 'alias']))]),
-    ].filter((x) => x && x !== name && !/^\d+$/.test(x));
-    result.push({
-      name,
-      aliases,
-      fields,
-      outfit,
-      ...(withState ? { state: grab(p, ['当前状态', 'state']) } : {}),
-    });
+// 路径相对单个人物，用 JSON 数组作键，避免同名叶子、点号或数组下标互相覆盖。
+// 聊天元数据仅保存用户改过的路径和开关，不保存变量值。
+export interface MvuChoice {
+  scope: string;
+  path: string;
+  enabled: boolean;
+}
+export interface MvuSelection {
+  choices: MvuChoice[];
+  outfit: boolean;
+  state: boolean;
+}
+export interface MvuItem {
+  key: string;
+  path: string[];
+  value: string;
+  enabled: boolean;
+  kind: 'name' | 'alias' | 'appearance' | 'wear' | 'state' | 'detail';
+  field?: CharTagField;
+}
+export interface MvuProfile {
+  id: string;
+  npc: boolean;
+  name: string;
+  containerName: string;
+  items: MvuItem[];
+}
+export const NPC_SCOPE = 'npc';
+const basicKeys = ['基础信息', '基本信息', '基础资料', 'basic', 'profile'];
+const appearanceKeys = ['外貌', '外观', 'appearance', '相貌'];
+const wearKeys = ['穿着', '衣着', '服装', 'outfit', 'clothing'];
+const nameKeys = ['姓名', '名字', '名称', 'name'];
+const aliasKeys = ['别名', '昵称', 'alias'];
+const visualKeys = new Map<string, CharTagField>();
+for (const [field, labels] of Object.entries(visual)) {
+  for (const key of [...labels, field]) visualKeys.set(key, field as CharTagField);
+}
+
+// 只决定初始勾选和已知绘图字段的映射。未识别的键仍可在 UI 单独选中。
+// 旧式 [值, 说明] 只默认读取第一项，说明和普通数组的其他项仍各自可选。
+function classify(path: string[], cfg: MvuSelection): Pick<MvuItem, 'kind' | 'field' | 'enabled'> {
+  const keys = path.at(-1) === '0' ? path.slice(0, -1) : path;
+  const [top] = keys;
+  const key = keys.at(-1)!;
+  const direct = keys.length === 1;
+  const basic = direct || (keys.length === 2 && basicKeys.includes(top));
+  if (basic && nameKeys.includes(key)) return { kind: 'name', enabled: true };
+  if (basic && aliasKeys.includes(key)) return { kind: 'alias', enabled: true };
+  if (basic || (keys.length === 2 && appearanceKeys.includes(top))) {
+    const field = visualKeys.get(key) ?? (direct && appearanceKeys.includes(key) ? 'features' : undefined);
+    if (field) return { kind: 'appearance', field, enabled: true };
   }
-  for (const key of ['主角', '玩家', '主人公', 'player', 'protagonist', 'user']) take(data[key]);
-  for (const key of [
+  if (wearKeys.includes(top) && (direct || (keys.length === 2 && clothes.includes(key))))
+    return { kind: 'wear', enabled: cfg.outfit };
+  if (direct && ['当前状态', 'state'].includes(key)) return { kind: 'state', enabled: cfg.state };
+  return { kind: 'detail', enabled: false };
+}
+
+/** 在「全部 NPC」中改动一个路径时，只同步该路径，保留其他个人选择。 */
+export function changeMvuChoices(
+  choices: MvuChoice[],
+  scope: string,
+  paths: string[],
+  enabled: boolean | null,
+): MvuChoice[] {
+  const keys = new Set(paths);
+  const next = choices.filter((r) => {
+    if (r.scope !== scope && !(scope === NPC_SCOPE && r.scope.startsWith('npc:'))) return true;
+    return enabled !== null && !keys.has(r.path);
+  });
+  if (enabled !== null) for (const path of keys) next.push({ scope, path, enabled });
+  return next;
+}
+
+/** 面板与实际写词共用同一份解析逻辑。只进入角色容器，绝不遍历整个 stat_data。 */
+export function mvuProfiles(
+  data: Row | null,
+  cfg: MvuSelection = { choices: [], outfit: true, state: false },
+): MvuProfile[] {
+  if (!data) return [];
+  const rules = new Map<string, Map<string, boolean>>();
+  for (const rule of cfg.choices) {
+    if (!rules.has(rule.scope)) rules.set(rule.scope, new Map());
+    rules.get(rule.scope)!.set(rule.path, rule.enabled);
+  }
+  const profiles: MvuProfile[] = [];
+  function take(raw: unknown, root: string, key?: string) {
+    const p = row(raw);
+    if (!Object.keys(p).length) return;
+    const npc = key !== undefined;
+    const containerName = key && !/^\d+$/.test(key) ? text(key) : '';
+    const name =
+      basicKeys.map((k) => grab(row(p[k]), nameKeys)).find(Boolean) || grab(p, nameKeys) || containerName;
+    if (!name) return;
+    const id = npc ? 'npc:' + JSON.stringify([root, containerName || name]) : 'player:' + root;
+    const personal = rules.get(id);
+    const common = npc ? rules.get(NPC_SCOPE) : undefined;
+    const inactive = p.启用 === false || p.enabled === false;
+    const items: MvuItem[] = [];
+    function visit(value: unknown, path: string[]) {
+      if (value && typeof value === 'object') {
+        for (const [k, v] of Object.entries(value)) visit(v, [...path, k]);
+        return;
+      }
+      const key = JSON.stringify(path);
+      const descriptor = classify(path, cfg);
+      const enabled = personal?.get(key) ?? common?.get(key) ?? (!inactive && descriptor.enabled);
+      items.push({ ...descriptor, key, path, value: value == null ? '' : String(value), enabled });
+    }
+    visit(p, []);
+    if (items.length) profiles.push({ id, npc, name, containerName, items });
+  }
+  for (const root of ['主角', '玩家', '主人公', 'player', 'protagonist', 'user']) take(data[root], root);
+  for (const root of [
     'NPC序列',
     'NPC列表',
     'NPC',
@@ -193,12 +263,49 @@ export function portraitsFrom(data: Row | null, withOutfit = true, withState = f
     'characters',
     'npcs',
   ]) {
-    const group = data[key];
+    const group = data[root];
     if (group && typeof group === 'object') {
-      for (const [name, value] of Object.entries(group)) take(value, name);
+      for (const [key, value] of Object.entries(group)) take(value, root, key);
     }
   }
-  return result;
+  return profiles;
+}
+
+/** 只构造已选字段的快照，原始人物对象和面板条目都不交给写词模型。 */
+export function selectedPortraits(profiles: MvuProfile[]): Portrait[] {
+  const people: Portrait[] = [];
+  for (const p of profiles) {
+    const items = p.items.filter((x) => x.enabled && text(x.value));
+    if (!items.length) continue;
+    const name = text(items.find((i) => i.kind === 'name')?.value) || p.containerName || p.name;
+    const aliases = new Set([p.containerName, ...splitAliases(name)]);
+    const person: Portrait = { name, aliases: [], fields: {}, outfit: {} };
+    for (const item of items) {
+      const value = text(item.value);
+      const key = item.path.at(-1) === '0' ? item.path.at(-2)! : item.path.at(-1)!;
+      if (item.kind === 'name') {
+        if (value !== name) aliases.add(value);
+      } else if (item.kind === 'alias') {
+        for (const alias of splitAliases(value)) aliases.add(alias);
+      } else if (item.field && !person.fields[item.field]) {
+        const val = item.field === 'age' ? ageOf(value) : value;
+        if (val) person.fields[item.field] = val;
+      } else if (item.kind === 'wear' && !person.outfit[key]) {
+        person.outfit[key] = value;
+      } else if (item.kind === 'state' && !person.state) {
+        person.state = value;
+      } else {
+        (person.details ??= []).push({ field: item.path.join(' / '), value });
+      }
+    }
+    person.aliases = [...aliases].filter((x) => x && x !== name && !/^\d+$/.test(x));
+    people.push(person);
+  }
+  return people;
+}
+
+export function portraitsFrom(data: Row | null, cfg?: MvuSelection): Portrait[] {
+  return selectedPortraits(mvuProfiles(data, cfg));
 }
 
 /** 同名或别名冲突宁可不补，避免把另一个人的年龄贴过来。 */

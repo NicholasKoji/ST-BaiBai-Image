@@ -147,7 +147,7 @@ function fillAge() {
   const ctx = getContext();
   if (!ctx || ctx.getCurrentChatId() !== props.chatId) return;
   const config = readPortraitSettings(ctx);
-  const people = followsMvu(config) ? portraitsFrom(readMvuSnapshot(ctx, props.floor), false) : [];
+  const people = followsMvu(config) ? portraitsFrom(readMvuSnapshot(ctx, props.floor), config) : [];
   const entries = charTagsBeforeFloor(props.floor + 1);
   let changed = 0;
   for (const c of characters.value) {

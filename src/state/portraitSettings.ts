@@ -1,7 +1,7 @@
 import { reactive } from 'vue';
 import { getContext, type STContext } from '@/st/context';
 import { CHAR_TAG_FIELDS } from './charTags';
-import type { FieldValues } from '@/autoTag/mvu';
+import type { FieldValues, MvuChoice } from '@/autoTag/mvu';
 
 export type PortraitMode = 'auto' | 'mvu' | 'manual';
 export interface PortraitSettings {
@@ -9,6 +9,7 @@ export interface PortraitSettings {
   follow: boolean;
   outfit: boolean;
   state: boolean;
+  choices: MvuChoice[];
   pins: { name: string; fields: FieldValues }[];
 }
 const key = 'baibai_image_portraits';
@@ -19,6 +20,16 @@ export function readPortraitSettings(ctx: STContext | null | undefined): Portrai
     follow: v?.follow === true,
     outfit: v?.outfit !== false,
     state: v?.state === true,
+    choices: Array.isArray(v?.choices)
+      ? v.choices.flatMap((rule) =>
+          rule &&
+          typeof rule.scope === 'string' &&
+          typeof rule.path === 'string' &&
+          typeof rule.enabled === 'boolean'
+            ? [{ scope: rule.scope, path: rule.path, enabled: rule.enabled }]
+            : [],
+        )
+      : [],
     pins: Array.isArray(v?.pins)
       ? v.pins.flatMap((p) => {
           if (!p || typeof p.name !== 'string' || !p.name.trim()) return [];
