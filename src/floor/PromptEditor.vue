@@ -6,7 +6,13 @@ import type { Orientation } from '@/backends/size';
 import BbiTextarea from '@/components/BbiTextarea.vue';
 import Icon from '@/components/Icon.vue';
 import ModalMask from '@/components/ModalMask.vue';
-import { activeOrientationLock } from '@/state/settings';
+import { fullNegativePrompt, fullPositivePrompt, characterCaption, naiSupportsCharacterPrompts } from '@/backends/nai';
+import { composePortrait, sourceLabels } from '@/autoTag/portraits';
+import { ageOf, charTagsBeforeFloor, lockedCharTagNames } from '@/state/charTags';
+import { getContext } from '@/st/context';
+import { portraitsFrom, readMvuSnapshot } from '@/autoTag/mvu';
+import { followsMvu, readPortraitSettings } from '@/state/portraitSettings';
+import { activeOrientationLock, effectiveNai, settings } from '@/state/settings';
 import { containsTagMarkup, type ImageTagContent } from '@/st/imageTagRegex';
 
 /**
@@ -25,6 +31,8 @@ import { containsTagMarkup, type ImageTagContent } from '@/st/imageTagRegex';
 const props = defineProps<{
   /** 打开时的原始内容(解析结果);草稿以此为基准比对「有没有真的改」。 */
   content: ImageTagContent;
+  floor: number;
+  chatId: string;
   /** 当前提示词下已有几张图(>1 时提示改提示词会收成一张)。 */
   historyCount: number;
   /** 后端是否已配置好(未配置时「应用并重新生成」不可点)。 */
@@ -105,11 +113,56 @@ const draft = computed<ImageTagContent>(() => ({
       name: oneLine(character.name),
       tag: oneLine(character.tag),
       nl: oneLine(character.nl),
+      ...(character.trace ? { trace:character.trace } : {}),
     }))
     // 与 parseImageTagContent 同口径:name/tag 缺一条即丢弃(空行不落进正文)
     .filter(character => character.name && character.tag),
   size: size.value,
 }));
+
+const preview = computed(() => {
+  if (settings.defaultBackend !== 'nai') return null;
+  const nai = effectiveNai();
+  const next = draft.value;
+  const supports = naiSupportsCharacterPrompts(nai.model);
+  return {
+    base: fullPositivePrompt(nai, next.tag, next.nl),
+    negative: fullNegativePrompt(nai),
+    model: nai.model, supports,
+    cast: supports ? next.characters.map(c => {
+      const groups = new Map<string,string[]>();
+      c.tag.split(',').forEach((v,i) => {
+        const key = c.trace?.[i] as keyof typeof sourceLabels | undefined;
+        const label = key && sourceLabels[key] || '原有或手填';
+        if (!groups.has(label)) groups.set(label, []);
+        groups.get(label)!.push(v.trim());
+      });
+      return { name:c.name, text:characterCaption(c), parts:Array.from(groups) };
+    }) : [],
+  };
+});
+
+// 旧图只在点击后更新草稿；同楼内可能有永久变化，保留原图的其余外貌和动作。
+function fillAge() {
+  const ctx = getContext();
+  if (!ctx || ctx.getCurrentChatId() !== props.chatId) return;
+  const config = readPortraitSettings(ctx);
+  const people = followsMvu(config) ? portraitsFrom(readMvuSnapshot(ctx, props.floor), false) : [];
+  const entries = charTagsBeforeFloor(props.floor + 1);
+  let changed = 0;
+  for (const c of characters.value) {
+    if (ageOf(c.tag) || ageOf(c.nl)) continue;
+    const updated = composePortrait({ name:c.name, tag:'', nl:'' }, entries,
+      { people, config, locked:lockedCharTagNames() });
+    const age = ageOf(updated.tag);
+    if (!age) continue;
+    const i = updated.tag.split(',').findIndex(t => ageOf(t) === age);
+    c.tag = [c.tag.trim(), age + ' years old'].filter(Boolean).join(', ');
+    c.trace = (c.trace ?? 'u'.repeat(c.tag.split(',').length - 1)) + (updated.trace?.[i] ?? 'f');
+    changed++;
+  }
+  if (!changed) toastr.info('没有缺失年龄，或本楼档案中没有匹配的年龄。', '柏宝绘');
+}
 
 function sameCharacters(a: ImageCharacterPrompt[], b: ImageCharacterPrompt[]): boolean {
   if (a.length !== b.length) return false;
@@ -362,12 +415,14 @@ onBeforeUnmount(() => {
         <div v-for="(character, index) in characters" :key="index" class="bbi-char-row">
           <input
             v-model="character.name"
+            @input="character.trace = undefined"
             class="bbi-input bbi-char-name"
             type="text"
             placeholder="角色名"
           />
           <input
             v-model="character.tag"
+            @input="character.trace = undefined"
             class="bbi-input bbi-char-tag"
             type="text"
             placeholder="tag(如 girl, black hair)"
@@ -392,6 +447,22 @@ onBeforeUnmount(() => {
         </button>
         <span class="bbi-field-hint">角色名与 tag 都填了才会生效,留空的行保存时自动丢弃。</span>
       </div>
+
+      <details v-if="preview" class="nai-preview">
+        <summary>最终发送预览 · {{ preview.cast.length }} 人</summary>
+        <p class="bbi-field-hint">{{ preview.model }} · 当前方案与草稿。人物栏单独发送，来源标记仅本地显示。</p>
+        <button v-if="preview.supports && characters.length" type="button" class="bbi-btn bbi-btn-sm" @click="fillAge">从本楼档案补齐缺失年龄</button>
+        <h4>正向 · 全局画面</h4>
+        <p>{{ preview.base }}</p>
+        <p v-if="!preview.supports && characters.length">当前模型不发送独立人物栏。</p>
+        <template v-for="(item,i) in preview.cast" :key="i">
+          <h4>{{ i+1 }} · {{ item.name }}</h4>
+          <p>{{ item.text }}</p>
+          <p v-for="[source,tags] in item.parts" :key="source" class="origin"><strong>{{source}}</strong> {{ tags.join(', ') }}</p>
+        </template>
+        <h4>负面提示词</h4>
+        <p>{{ preview.negative }}</p>
+      </details>
 
       <!-- 改提示词会换 promptHash 桶,而 stale 态只显示最新一张、翻页器不出现。
            这是既有存储设计,但手动改提示词会让它从边角情况变成日常,故明确告知。 -->
@@ -512,6 +583,12 @@ onBeforeUnmount(() => {
   }
 }
 
+.nai-preview { border:1px solid var(--bbi-line); border-radius:var(--bbi-radius-sm); padding:10px; min-width:0; }
+.nai-preview summary { cursor:pointer; color:var(--bbi-accent); font-weight:600; }
+.nai-preview p { font-size:12px; line-height:1.55; margin:5px 0; overflow-wrap:anywhere; user-select:text; }
+.nai-preview h4 { margin:12px 0 4px; font-size:13px; }
+.nai-preview .origin { color:var(--bbi-ink-muted); }
+.nai-preview strong { color:var(--bbi-accent); margin-right:5px; }
 .bbi-editor-note {
   margin: 0;
   padding: 8px 10px;

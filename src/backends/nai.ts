@@ -445,7 +445,7 @@ export function fullPositivePrompt(nai: NaiRunConfig, prompt: string, nl = ''): 
   return naiSupportsCharacterPrompts(nai.model) && nl.trim() ? `${tags}. ${nl.trim()}` : tags;
 }
 
-function characterCaption(character: ImageCharacterPrompt): string {
+export function characterCaption(character: ImageCharacterPrompt): string {
   // Character Prompts identify one subject: library count tags (1girl/1boy) become girl/boy here.
   const tag = character.tag
     .split(',')

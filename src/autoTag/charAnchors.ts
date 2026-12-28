@@ -1,5 +1,6 @@
 import { requestCompletion, requestViaMainApi, type ChatMsg } from '@/api/client';
 import {
+  buildEntryTag,
   CHAR_TAG_FIELD_LABELS,
   CHAR_TAG_FIELDS,
   applyCharTagOps,
@@ -22,7 +23,7 @@ import { getTagGenChannel } from '@/state/settings';
  * - 规范里「40 个 tag 以内」的预算无法执行:AI 数 @小雪 是 1 个,实际展开成 6 个。
  * - 库脏数据被无条件放大:动作/场景词误入 outfit 字段时,每次展开都带上它。
  * 库文本本就在同一上下文里、字段值明明白白列着,照抄可见文本比凭记忆复述可靠,
- * 原设计高估了漂移风险。故改回「库只作参考,AI 自己写全」。
+ * 原设计高估了漂移风险。故库仍向写词模型提供参考。NAI 独立角色栏另由 composePortrait 按姓名合并固定字段。
  *
  * applyCharRefs 系函数保留:模型偶发写出 @名字 时仍会被替换掉,不至于把字面量
  * 送进生图。即从主路径降级为兜底。
@@ -70,6 +71,8 @@ const CONVERT_SPEC = `你是外貌 tag 转换器。把给出的角色中文外�
 
 字段与示例:
 - sex(性别):1girl / 1boy / androgynous 等
+- age(实际年龄)、apparentAge(外观年龄)、height(身高厘米)、weight(体重公斤)填数字字符串，没有明确数据就留空。
+- face(脸型)、features(五官)、eyeShape(眼型)、brows(眉型)、beard(胡须)、frame(骨架)、posture(体态)、demeanor(气质)可按原文填英文短语。
 - hair(头发):long black hair / short silver hair 等
 - eyes(眼睛):red eyes / blue eyes 等
 - skin(肤色):tan / dark skin 等(没提就留空;白皙是默认肤色,不需要记录)
@@ -80,7 +83,7 @@ const CONVERT_SPEC = `你是外貌 tag 转换器。把给出的角色中文外�
 1. 只提取固定基础特征;服装、饰品、状态、表情、动作、场景一律不写。
 2. hair 与 eyes 是二次元角色身份锚点：描述里只要出现发色、发型/长度或瞳色线索就必须写入对应字段，不得遗漏或塞进 extra；hair 尽量同时保留颜色和长度/发型，eyes 保留颜色。
 3. 描述里没提的细节不要脑补,对应字段留空字符串。
-4. 只返回一个 JSON 对象:{"角色名":{"sex":"...","hair":"...","eyes":"...","skin":"...","body":"...","extra":"..."}},键与输入的角色名完全一致;不要 Markdown 代码块、不要解释。`;
+4. 只返回一个 JSON 对象:{"角色名":{"sex":"...","age":"...","face":"...","height":"...","hair":"...","eyes":"...","skin":"...","body":"...","extra":"..."}},键与输入的角色名完全一致;不要 Markdown 代码块、不要解释。`;
 
 /** 字段值清洗:换行压成空格、剥 bbi_image 系子标签字面量(防止污染注入格式)。 */
 function sanitizeTagValue(value: unknown): string {
@@ -191,13 +194,7 @@ export function resolveCharAnchors(
 const REF_PATTERN = /@([\p{L}\p{N}_.·]+)/gu;
 
 function joinEntryTag(entry: CharTagEntry): string {
-  // 与 state/charTags.buildEntryTag 同构;重复这一小段以避开循环依赖
-  if (entry.raw.trim() && CHAR_TAG_FIELDS.every(f => !(entry.fields[f] ?? '').trim())) {
-    return entry.raw.trim();
-  }
-  return CHAR_TAG_FIELDS.map(f => (entry.fields[f] ?? '').trim())
-    .filter(Boolean)
-    .join(', ');
+  return buildEntryTag(entry);
 }
 
 /** 压缩替换后残留的分隔符垃圾:连续逗号、行首行尾逗号。 */

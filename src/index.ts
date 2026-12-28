@@ -5,6 +5,7 @@ import { bindFloorHydration } from '@/floor/hydrate';
 import { injectMenuButton } from '@/menu';
 import { registerPublicInterface } from '@/public/register';
 import { bindActiveCardSync } from '@/state/activeCard';
+import { bindPortraitSettings } from '@/state/portraitSettings';
 import { bindCharTagSync } from '@/state/charTags';
 import { initGlobalCharTags } from '@/state/globalCharTags';
 import { hydrateSettings } from '@/state/settings';
@@ -101,6 +102,7 @@ async function hydrateWhenReady(attempt = 0) {
       initGlobalCharTags();
       bindActiveCardSync();
       bindCharTagSync();
+      bindPortraitSettings();
       ensureImageTagRegexRegistered();
       bindAutoTagging();
       bindFloorHydration();

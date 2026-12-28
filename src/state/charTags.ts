@@ -13,29 +13,43 @@ import { reactive } from 'vue';
  * charTagLib 只是响应式派生缓存:合并基线(本聊天优先,全局补同名空缺) + 按楼层物理顺序重放自动变化。
  */
 
-export type CharTagField = 'fandom' | 'sex' | 'hair' | 'eyes' | 'skin' | 'body' | 'extra' | 'outfit';
-
-export const CHAR_TAG_FIELDS: readonly CharTagField[] = [
-  'fandom',
-  'sex',
-  'hair',
-  'eyes',
-  'skin',
-  'body',
-  'extra',
-  'outfit',
-];
+export const FIELD_GROUPS = [
+  { name: '基础信息', fields: ['sex', 'age', 'apparentAge', 'height', 'alias', 'role', 'fandom'] },
+  { name: '面容与发型', fields: ['face', 'features', 'hair', 'hairStyle', 'bangs', 'eyes', 'eyeShape', 'brows', 'nose', 'lips', 'beard', 'skin', 'texture', 'extra'] },
+  { name: '身材与体态', fields: ['body', 'weight', 'frame', 'shoulders', 'muscle', 'proportions', 'measurements', 'posture'] },
+  { name: '气质与辨识点', fields: ['demeanor', 'expression', 'outfit', 'accessories'] },
+] as const;
+export type CharTagField = (typeof FIELD_GROUPS)[number]['fields'][number];
 
 export const CHAR_TAG_FIELD_LABELS: Record<CharTagField, string> = {
-  fandom: '同人身份 tag',
-  sex: '性别',
-  hair: '头发',
-  eyes: '眼睛',
-  skin: '肤色',
-  body: '体型',
-  extra: '标志特征',
-  outfit: '固定着装',
+  fandom: '同人身份 tag', sex: '性别', age: '实际年龄', apparentAge: '外观年龄',
+  height: '身高', alias: '别名', role: '身份职业', face: '脸型', features: '五官轮廓',
+  hair: '头发', hairStyle: '发型与长度', bangs: '刘海', eyes: '眼睛',
+  eyeShape: '眼型', brows: '眉形', nose: '鼻型', lips: '嘴唇', beard: '胡须',
+  skin: '肤色', texture: '肤质', body: '体型', weight: '体重', frame: '骨架',
+  shoulders: '肩背', muscle: '肌肉', proportions: '身材比例', measurements: '围度',
+  posture: '习惯体态', demeanor: '气质', expression: '惯常神态', extra: '标志特征',
+  outfit: '固定着装', accessories: '固定配饰',
 };
+export const CHAR_TAG_FIELDS: readonly CharTagField[] = Object.keys(CHAR_TAG_FIELD_LABELS) as CharTagField[];
+
+export function ageOf(value = ''): string {
+  if (/^-/.test(value.trim())) return '';
+  const number = value.trim().match(/^(\d{1,3})(?:\s*(?:岁|years? old|yo))?$/i)
+    ?? value.match(/\b(\d{1,3})[ -]*years?[ -]*old\b|(?:年龄|age[d]?)[:： ]*(\d{1,3})|(?:^|[^\d-])(\d{1,3})岁/i);
+  return number?.slice(1).find(Boolean) ?? '';
+}
+
+export function fieldTag(field: CharTagField, value: string): string {
+  if (!value || field === 'role' || field === 'alias') return '';
+  if (field === 'age') return ageOf(value) ? ageOf(value) + ' years old' : '';
+  if (field === 'apparentAge') return 'looks ' + value.replace(/岁$/, '').replace(/[~～至–]/g, '-') + (/^[\d ~～至–岁-]+$/.test(value) ? ' years old' : '');
+  if (field === 'height' || field === 'weight') {
+    const units = field === 'height' ? 'cm' : 'kg';
+    return /^\d+(?:\.\d+)?$/.test(value) ? value + ' ' + units : value.replace(/厘米|公分/, ' cm').replace(/公斤|千克/, ' kg');
+  }
+  return value;
+}
 
 export type CharTagSource = 'book' | 'manual' | 'ai';
 export type CharTagHistoryField = CharTagField | 'new' | 'raw' | 'nl';
@@ -151,7 +165,7 @@ export function lockedCharTagNames(): ReadonlySet<string> {
 }
 
 export function emptyCharFields(): Record<CharTagField, string> {
-  return { fandom: '', sex: '', hair: '', eyes: '', skin: '', body: '', extra: '', outfit: '' };
+  return Object.fromEntries(CHAR_TAG_FIELDS.map(field => [field, ''])) as Record<CharTagField, string>;
 }
 
 export function charFieldsEmpty(fields: Record<CharTagField, string>): boolean {
@@ -160,7 +174,7 @@ export function charFieldsEmpty(fields: Record<CharTagField, string>): boolean {
 
 export function buildEntryTag(entry: Pick<CharTagEntry, 'fields' | 'raw'>): string {
   if (entry.raw.trim() && charFieldsEmpty(entry.fields)) return entry.raw.trim();
-  return CHAR_TAG_FIELDS.map(field => (entry.fields[field] ?? '').trim())
+  return CHAR_TAG_FIELDS.map(field => fieldTag(field, (entry.fields[field] ?? '').trim()))
     .filter(Boolean)
     .join(', ');
 }
@@ -199,6 +213,7 @@ function normalizeFields(raw: unknown): Record<CharTagField, string> {
   for (const field of CHAR_TAG_FIELDS) {
     const value = (raw as Record<string, unknown>)[field];
     if (typeof value === 'string') fields[field] = value.trim();
+    else if (typeof value === 'number' && ['age','apparentAge','height','weight'].includes(field) && value >= 0) fields[field] = String(value);
   }
   return fields;
 }

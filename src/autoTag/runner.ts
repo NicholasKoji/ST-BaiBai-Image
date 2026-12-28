@@ -1,4 +1,7 @@
 import { requestCompletion, requestViaMainApi, requestViaPreset } from '@/api/client';
+import { followsMvu, readPortraitSettings } from '@/state/portraitSettings';
+import { portraitsFrom, waitForSnapshot } from './mvu';
+import { composePortrait, portraitReference, positionedPortraits } from './portraits';
 import { readBookMemory } from '@/autoTag/bookMemory';
 import {
   applyPositionedCharRefs,
@@ -123,6 +126,7 @@ function textHash(text: string): string {
 }
 
 interface RunOptions {
+  previousMvu?: unknown;
   /** 手动触发(楼层按钮):绕过 autoTag.enabled 与 processed 去重;空结果也给出反馈。 */
   manual?: boolean;
   /** 重新生成:先把已有 tag 从正文剔除再分析/注入;旧图片保留在卡片历史里。 */
@@ -389,6 +393,14 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
   };
 
   try {
+    const config = readPortraitSettings(context);
+    const snapshot = followsMvu(config)
+      ? await waitForSnapshot(context, floor, controller.signal, opts.previousMvu, opts.manual ? 1000 : 8000)
+      : null;
+    const people = portraitsFrom(snapshot, config.outfit, config.state);
+    if (followsMvu(config) && !people.length) {
+      toastr.warning('本楼暂无可识别的 MVU 人物，已用角色档案继续。', '柏宝绘');
+    }
     const memory = readBookMemory(floor, context.chat[floor]?.mes ?? '', context.name1);
     // 单槽重写:库文本要包含本楼已落档的增量(首次全量分析建的档),否则 AI 会把
     // 已建档角色当新人重写。charTagsBeforeFloor(floor + 1) 正好含本楼(swipe 匹配时生效)。
@@ -397,6 +409,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     const lockedNames = lockedCharTagNames();
     // 纯本地渲染:建档由主请求在同一次输出里完成(changes 的 field="new")
     const anchors = resolveCharAnchors(entriesBefore, lockedNames);
+    const portraits = { config, people, locked: lockedNames };
     // 单槽重写:协议强制「恰好 1 张」,并把该槽位当前提示词与其余槽位摘要带给模型
     // (锚住同一个画面、别抢别人的画面)。min/max 要同时覆盖 build 的规则文案与下面的
     // parse 校验,只改一处会自相矛盾。选段同理:恰好每组一张。
@@ -421,7 +434,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       promptOptions,
       memory,
       preparedTarget,
-      anchors.text,
+      [anchors.text, portraitReference(portraits)].filter(Boolean).join('\n\n'),
       slot
         ? buildSlotTaskNote(rawSource, slot.seq)
         : focusGroups
@@ -539,6 +552,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     const effectiveOps = lockedNames.size
       ? planOps.filter(item => !lockedNames.has(item.op.name))
       : planOps;
+    const positioned = positionedPortraits(portraits, effectiveOps);
     const floorOps = effectiveOps.map(item => item.op);
     const previousDelta = readCharTagFloorDelta(message);
 
@@ -605,6 +619,12 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
           character.nl = charNl.text;
           for (const n of charNl.unknown) unknownNames.add(n);
         }
+      }
+      if (profile.naiCharPrompts && image.characters.length) {
+        const entries = entriesAtPosition(anchors.entries, effectiveOps, image.sourceLine, lockedNames);
+        image.characters = image.characters.map(c => composePortrait(c, entries, positioned));
+      } else {
+        for (const c of image.characters) delete c.visual;
       }
       for (const n of tagRes.unknown) unknownNames.add(n);
     }
@@ -801,14 +821,14 @@ function cancelAll(): void {
   running.clear();
 }
 
-function scheduleForGeneratedFloor(floor: number, chatId: string): void {
+function scheduleForGeneratedFloor(floor: number, chatId: string, previousMvu?: unknown): void {
   diagnostic('schedule', { floor, chatId });
   const timer = setTimeout(() => {
     scheduled.delete(timer);
     const currentChatId = getContext()?.getCurrentChatId?.() ?? '';
     diagnostic('schedule:fire', { floor, chatId, currentChatId, sameChat: currentChatId === chatId });
     if (currentChatId !== chatId) return;
-    void runForFloor(floor);
+    void runForFloor(floor, { previousMvu });
   }, 0);
   scheduled.add(timer);
 }
@@ -882,6 +902,7 @@ export function bindAutoTagging(): void {
     generationStopped: events.GENERATION_STOPPED ?? null,
     chatChanged: events.CHAT_CHANGED,
   });
+  const previous = new Map<number, unknown>();
   context.eventSource.on(
     events.GENERATION_STARTED,
     (type: unknown, options: unknown, dryRun: unknown) => {
@@ -890,6 +911,14 @@ export function bindAutoTagging(): void {
         chatId && !dryRun && typeof type === 'string' && type !== 'quiet' && type !== 'impersonate',
       );
       diagnostic('GENERATION_STARTED', { chatId, type, dryRun, eligible, options });
+      if (eligible) {
+        previous.clear();
+        const current = getContext();
+        if (current && followsMvu(readPortraitSettings(current))) current.chat.forEach((msg, i) => {
+          const data = msg.variables?.[msg.swipe_id ?? 0]?.stat_data;
+          if (data) previous.set(i, data);
+        });
+      }
       beginGeneration(chatId, type, dryRun);
     },
   );
@@ -904,7 +933,8 @@ export function bindAutoTagging(): void {
       return;
     }
     // Do not block ST finalization, and pin the deferred run to the originating chat.
-    scheduleForGeneratedFloor(floor, chatId);
+    scheduleForGeneratedFloor(floor, chatId, previous.get(floor));
+    previous.clear();
   });
   if (events.GENERATION_ENDED) {
     context.eventSource.on(events.GENERATION_ENDED, (...args: unknown[]) => {
@@ -915,11 +945,13 @@ export function bindAutoTagging(): void {
   if (events.GENERATION_STOPPED) {
     context.eventSource.on(events.GENERATION_STOPPED, (...args: unknown[]) => {
       diagnostic('GENERATION_STOPPED', { args });
+      previous.clear();
       clearGeneration();
     });
   }
   context.eventSource.on(events.CHAT_CHANGED, (...args: unknown[]) => {
     diagnostic('CHAT_CHANGED', { args, currentChatId: getContext()?.getCurrentChatId?.() ?? '' });
+    previous.clear();
     cancelAll();
   });
 }

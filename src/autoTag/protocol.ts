@@ -1,3 +1,5 @@
+import { visualFields } from './portraits';
+import type { FieldValues } from './mvu';
 import { validateComicLayout, type ComicLayout } from '@/backends/mossLayout';
 import { normalizeOrientation, type Orientation } from '@/backends/size';
 import type { TargetSegment } from '@/autoTag/clean';
@@ -9,6 +11,9 @@ import {
 } from '@/state/charTags';
 
 export interface ImageCharacterPrompt {
+  /** 临时译写，合并后移除。trace 只记录每个 tag 的来源代号。 */
+  visual?: FieldValues;
+  trace?: string;
   name: string;
   tag: string;
   nl: string;
@@ -58,19 +63,7 @@ export interface CharChange {
   sourceLine: number;
 }
 
-const HISTORY_FIELDS: ReadonlySet<string> = new Set([
-  'fandom',
-  'sex',
-  'hair',
-  'eyes',
-  'skin',
-  'body',
-  'extra',
-  'outfit',
-  'new',
-  'raw',
-  'nl',
-]);
+const HISTORY_FIELDS: ReadonlySet<string> = new Set([...CHAR_TAG_FIELDS, 'new', 'raw', 'nl']);
 
 interface SourceLine {
   text: string;
@@ -155,7 +148,8 @@ function sanitizeCharacters(value: unknown, imageIndex: number): ImageCharacterP
       const name = sanitizeContent(item.name, `characters[${index}].name`, imageIndex);
       const tag = sanitizeContent(item.tag ?? item.prompt, `characters[${index}].tag`, imageIndex);
       const nl = sanitizeContent(item.nl, `characters[${index}].nl`, imageIndex);
-      if (name && tag) characters.push({ name, tag, nl });
+      const visual = visualFields(item.visual);
+      if (name && tag) characters.push({ name, tag, nl, ...(visual ? { visual } : {}) });
     } catch {
       // A malformed character prompt must not discard an otherwise valid image plan.
     }
@@ -287,7 +281,7 @@ function firstPosition(positions: Map<string, number>): { position: string; sour
 function parseNewFields(raw: Record<string, unknown>): string | null {
   const fields: Partial<Record<CharTagField, string>> = {};
   for (const field of CHAR_TAG_FIELDS) {
-    const value = raw[field];
+    const value = typeof raw[field] === 'number' && ['age', 'height', 'weight', 'apparentAge'].includes(field) ? String(raw[field]) : raw[field];
     const text = typeof value === 'string' ? value.trim().replace(/[\r\n]+/g, ' ') : '';
     if (text) fields[field] = text;
   }
@@ -309,7 +303,7 @@ function parseChanges(raw: unknown, positions: Map<string, number>): CharChange[
     // 建档全楼生效,位置只作记录,缺失就回落首位;永久变化必须知道从哪生效,位置坏 = 丢弃
     if (!parsedPosition && field !== 'new') continue;
     const { position, sourceLine } = parsedPosition ?? firstPosition(positions);
-    let value = typeof o.value === 'string' ? o.value.trim() : '';
+    let value = typeof o.value === 'string' ? o.value.trim() : typeof o.value === 'number' && ['age', 'height', 'weight', 'apparentAge'].includes(field) ? String(o.value) : '';
     const fields =
       o.fields && typeof o.fields === 'object' && !Array.isArray(o.fields)
         ? (o.fields as Record<string, unknown>)

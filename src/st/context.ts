@@ -5,6 +5,7 @@
  */
 
 export interface STMessage {
+  variables?: Array<{ stat_data?: Record<string, unknown> } | undefined>;
   name: string;
   is_user: boolean;
   is_system: boolean;

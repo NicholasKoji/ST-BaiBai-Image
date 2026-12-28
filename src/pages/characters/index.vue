@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import BbiSelect from '@/components/BbiSelect.vue';
+import PortraitPanel from './PortraitPanel.vue';
 import BbiTextarea from '@/components/BbiTextarea.vue';
 import ConfirmDialog from '@/components/ConfirmDialog.vue';
 import Icon from '@/components/Icon.vue';
@@ -10,6 +11,7 @@ import { readBookMemory } from '@/autoTag/bookMemory';
 import { naiPreciseRefCaps } from '@/backends/nai';
 import { cardAvatarUrl } from '@/backends/preciseRefStore';
 import {
+  ageOf, FIELD_GROUPS,
   CHAR_TAG_FIELDS,
   CHAR_TAG_FIELD_LABELS,
   buildEntryTag,
@@ -78,7 +80,9 @@ const historyOpen = ref(false);
 const confirmRollbackOpen = ref(false);
 const pendingRollback = ref<{ name: string; record: CharTagChangeRecord } | null>(null);
 
-const FIELD_PLACEHOLDERS: Record<CharTagField, string> = {
+const FIELD_PLACEHOLDERS: Partial<Record<CharTagField, string>> = {
+  age: '如 32', apparentAge: '如 30-35', height: '如 175 cm', alias: '多个称呼用逗号分隔', role: '职业或身份，仅供写词参考',
+  face: '如 oval face', features: '如 defined cheekbones', demeanor: '如 composed',
   fandom: '同人角色填: character name (copyright name), 不带转义括号; 原创留空',
   sex: '如 1girl / 1boy',
   hair: '如 long black hair',
@@ -124,7 +128,7 @@ const editingHistory = computed<CharTagChangeRecord[]>(() => {
 function chipsOf(entry: CharTagEntry): { label: string; value: string }[] {
   const chips: { label: string; value: string }[] = [];
   for (const f of CHAR_TAG_FIELDS) {
-    const value = entry.fields[f]?.trim();
+    const value = entry.fields[f]?.trim() || (f === 'age' ? ageOf(entry.nl) : '');
     if (value) chips.push({ label: CHAR_TAG_FIELD_LABELS[f], value });
   }
   return chips;
@@ -136,7 +140,7 @@ function openEntry(entry: CharTagEntry, scope: Scope) {
   draftScope.value = scope;
   draft.value = {
     name: entry.name,
-    fields: { ...emptyCharFields(), ...entry.fields },
+    fields: { ...emptyCharFields(), ...entry.fields, age: entry.fields.age || (!entry.raw ? ageOf(entry.nl) : '') },
     raw: entry.raw,
     nl: entry.nl,
   };
@@ -289,6 +293,14 @@ function confirmEntry() {
     toastr.warning('角色名不能为空', '柏宝绘');
     return;
   }
+  if (d.fields.age && !ageOf(d.fields.age)) {
+    toastr.warning('请填写数字年龄', '柏宝绘');
+    return;
+  }
+  if (Object.values(d.fields).some(v => /[<>]/.test(v))) {
+    toastr.warning('外貌字段不能含尖括号', '柏宝绘');
+    return;
+  }
   if (!previewTag.value) {
     toastr.warning('至少填一个外貌字段(或整串 tag)', '柏宝绘');
     return;
@@ -424,9 +436,7 @@ function sourceLabel(entry: CharTagEntry): string {
     </div>
     <hr class="bbi-rule" />
 
-    <p class="bbi-field-hint">
-      角色固定外貌库:生成 tag 时 AI 照抄库中字段,@角色名 占位符也会被替换为库中最新外貌,稳定不漂移。
-    </p>
+    <PortraitPanel />
 
     <!-- ===== 当前角色卡的精准参考(NAI 4.5 / V5,跨本卡所有聊天共享、换卡自动切换) ===== -->
     <div class="bbi-char-section bbi-card-ref-section">
@@ -664,9 +674,11 @@ function sourceLabel(entry: CharTagEntry): string {
 
         <div class="bbi-modal-field">
           <span class="bbi-modal-label">外貌字段</span>
+          <details v-for="(group,i) in FIELD_GROUPS" :key="group.name" :open="i === 0" class="field-group">
+            <summary>{{ group.name }} · {{ group.fields.filter(f => draft?.fields[f]).length }}</summary>
           <div class="bbi-char-form">
             <label
-              v-for="f in CHAR_TAG_FIELDS"
+              v-for="f in group.fields"
               :key="f"
               class="bbi-char-form-row"
               :class="{ 'is-wide': f === 'outfit' }"
@@ -675,13 +687,14 @@ function sourceLabel(entry: CharTagEntry): string {
               <input
                 v-model="draft.fields[f]"
                 class="bbi-input"
-                :placeholder="FIELD_PLACEHOLDERS[f]"
+                :placeholder="FIELD_PLACEHOLDERS[f] || '可选 · 英文外貌词'"
                 @input="markManual"
               />
             </label>
           </div>
+          </details>
         </div>
-        <span class="bbi-field-hint">只写固定基础特征;服装、表情、动作不入库,每次按剧情生成。</span>
+        <span class="bbi-field-hint">别名和身份仅用于识别与写词。日常穿着与动作跟随剧情，固定特征填英文。</span>
 
         <label class="bbi-modal-field">
           <span class="bbi-modal-label">整串模式(可选)</span>
@@ -1054,6 +1067,8 @@ function sourceLabel(entry: CharTagEntry): string {
 }
 
 /* —— 字段表单:两列网格,固定着装独占一行 —— */
+.field-group { border-bottom:1px solid var(--bbi-line); padding: 6px 0 10px; }
+.field-group summary { font-weight:600; cursor:pointer; color:var(--bbi-ink-soft); padding:6px 0; }
 .bbi-char-form {
   display: grid;
   grid-template-columns: 1fr 1fr;
