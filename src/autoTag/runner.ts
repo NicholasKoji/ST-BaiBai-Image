@@ -1,6 +1,7 @@
 import { requestCompletion, requestViaMainApi, requestViaPreset } from '@/api/client';
 import { followsMvu, readPortraitSettings, portraitSession } from '@/state/portraitSettings';
 import { saveArchive } from '@/state/mvuSync';
+import { profileOp, profilePins, readCompletion } from './englishProfile';
 import {
   ARCHIVE_KEY, attachArchive, buildArchive, finishArchive, previousArchive, translationInstruction, translationTasks,
 } from './mvuArchive';
@@ -32,6 +33,9 @@ import { buildSlotTaskNote } from '@/autoTag/slotPlan';
 import {
   BBI_CHAR_EXTRA_KEY,
   CHAR_TAG_FIELDS,
+  applyCharTagOps,
+  profileGaps,
+  savedProfiles,
   charTagsBeforeFloor,
   createCharTagNewOp,
   createCharTagSetOp,
@@ -409,15 +413,23 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     const memory = readBookMemory(floor, context.chat[floor]?.mes ?? '', context.name1);
     // 单槽重写:库文本要包含本楼已落档的增量(首次全量分析建的档),否则 AI 会把
     // 已建档角色当新人重写。charTagsBeforeFloor(floor + 1) 正好含本楼(swipe 匹配时生效)。
-    const entriesBefore = slot ? charTagsBeforeFloor(floor + 1) : charTagsBeforeFloor(floor);
+    const confirmed = savedProfiles(message);
+    const originalDelta = message.extra?.[BBI_CHAR_EXTRA_KEY];
     // 锁定名(全局库 ⊖ 本聊天基线):AI 的 changes 对这些名字一律无效,库文本里带 [locked] 标记
     const lockedNames = lockedCharTagNames();
+    const entriesBefore = slot ? charTagsBeforeFloor(floor + 1)
+      : applyCharTagOps(charTagsBeforeFloor(floor), confirmed, floor, lockedNames);
     // 纯本地渲染:建档由主请求在同一次输出里完成(changes 的 field="new")
     const anchors = resolveCharAnchors(entriesBefore, lockedNames);
     const oldArchive = message.extra?.[ARCHIVE_KEY];
     const archive = buildArchive(people, config, lockedNames, message.swipe_id ?? 0, previousArchive(context.chat, floor));
-    const tasks = translationTasks(archive);
-    const portraits = { config, people: attachArchive(people, archive), locked: lockedNames };
+    const completeNames = new Set(entriesBefore.filter(e => !profileGaps(e.fields).length).map(e => e.name));
+    const incomplete = archive.people.filter(p=> !completeNames.has(p.name)).map(p=>p.name);
+    const fillNote = !slot && incomplete.length
+      ? '以下 MVU 人物如果本次入镜，即使在库中已有少量字段，也请在 changes 用 field="new" 提供完整英文固定档案，沿用已有识别特征，推断缺失项。' + JSON.stringify(incomplete)
+      : '';
+    const tasks = translationTasks(archive, undefined, completeNames);
+    const portraits = { config, people: attachArchive(people, archive), locked: lockedNames, entries: entriesBefore };
     // 单槽重写:协议强制「恰好 1 张」,并把该槽位当前提示词与其余槽位摘要带给模型
     // (锚住同一个画面、别抢别人的画面)。min/max 要同时覆盖 build 的规则文案与下面的
     // parse 校验,只改一处会自相矛盾。选段同理:恰好每组一张。
@@ -442,7 +454,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       promptOptions,
       memory,
       preparedTarget,
-      [anchors.text, portraitReference(portraits), translationInstruction(tasks)].filter(Boolean).join('\n\n'),
+      [anchors.text, portraitReference(portraits), fillNote, translationInstruction(tasks)].filter(Boolean).join('\n\n'),
       slot
         ? buildSlotTaskNote(rawSource, slot.seq)
         : focusGroups
@@ -495,6 +507,20 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
             candidate.changes.some(change => change.field === 'new' && !change.nl?.trim())
           ) {
             throw new Error('NAI 4.5/V5 建档必须附带 nl 外貌描述');
+          }
+          if (!slot) {
+            for (const change of candidate.changes) {
+              if (change.field !== 'new' || !incomplete.includes(change.name)) continue;
+              const selected = archive.people.find(p => p.name === change.name)!;
+              const before = entriesBefore.find(e => e.name === change.name)
+                ?? { name: change.name, fields:emptyCharFields(), nl:'', raw:'' };
+              const completed = readCompletion({fields:JSON.parse(change.value),nl:change.nl}, selected,
+                before, profilePins(config,change.name));
+              const missing = profileGaps(completed.fields);
+              if (missing.length) throw Error(change.name + ' 的英文档案缺少 ' + missing.join(', '));
+              change.value = JSON.stringify(completed.fields);
+              change.nl = completed.nl || undefined;
+            }
           }
           parsed.plan = candidate;
         };
@@ -565,7 +591,13 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     const syncArchive = !!snapshot && (archive.people.length > 0 || !!oldArchive)
       && message.extra?.[ARCHIVE_KEY] === oldArchive
       && JSON.stringify(config) === JSON.stringify(readPortraitSettings(context));
-    const floorOps = effectiveOps.map(item => item.op);
+    for (const item of effectiveOps) {
+      if (item.op.kind !== 'new' || completeNames.has(item.op.name)) continue;
+      const op = item.op;
+      if (incomplete.includes(op.name) && !profileGaps(op.fields).length)
+        item.op = profileOp(op.name, op.fields, op.nl);
+    }
+    const floorOps = [...confirmed, ...effectiveOps.map(item => item.op)];
     const previousDelta = readCharTagFloorDelta(message);
 
     // @占位符按正文位置替换：变化前图片用旧档，变化位置及之后用新档。
@@ -689,7 +721,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       key: BBI_CHAR_EXTRA_KEY,
       value: makeCharTagFloorDelta(floorOps, swipeId ?? 0),
     };
-    const updates: MessageExtraUpdate[] = slot ? [] : [charDelta];
+    const updates: MessageExtraUpdate[] = slot || message.extra?.[BBI_CHAR_EXTRA_KEY] !== originalDelta ? [] : [charDelta];
     if (syncArchive) {
       updates.push({ key: ARCHIVE_KEY, value: archive });
     }

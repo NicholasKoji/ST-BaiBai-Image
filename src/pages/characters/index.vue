@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import BbiSelect from '@/components/BbiSelect.vue';
 import PortraitPanel from './PortraitPanel.vue';
-import MvuArchivePanel from './MvuArchivePanel.vue';
-import { latestPortraits } from '@/state/mvuSync';
-import { archiveForEntry, archiveField } from '@/autoTag/mvuArchive';
+import { latestPortraits, generateProfile } from '@/state/mvuSync';
+import { archiveForEntry } from '@/autoTag/mvuArchive';
 import BbiTextarea from '@/components/BbiTextarea.vue';
 import ConfirmDialog from '@/components/ConfirmDialog.vue';
 import Icon from '@/components/Icon.vue';
@@ -14,7 +13,7 @@ import { readBookMemory } from '@/autoTag/bookMemory';
 import { naiPreciseRefCaps } from '@/backends/nai';
 import { cardAvatarUrl } from '@/backends/preciseRefStore';
 import {
-  ageOf, FIELD_GROUPS,
+  ageOf, FIXED_FIELDS, profileGaps,
   CHAR_TAG_FIELDS,
   CHAR_TAG_FIELD_LABELS,
   buildEntryTag,
@@ -48,7 +47,7 @@ import {
   type NaiPreciseRef,
 } from '@/state/settings';
 import { getContext } from '@/st/context';
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, shallowRef } from 'vue';
 
 /**
  * 角色管理 —— 两层固定外貌库:
@@ -73,10 +72,32 @@ const editingName = ref<string | null>(null);
 const editingScope = ref<Scope>('chat');
 const draftScope = ref<Scope>('chat');
 const draft = ref<Draft | null>(null);
-// 草稿来源:手改内容即转 manual;「从柏宝书重新生成」后转 book。
+// 草稿来源用于保留旧版手动建档和柏宝书入口。
 const draftSource = ref<CharTagEntry['source']>('manual');
 const draftDesc = ref('');
 const regenerating = ref(false);
+const saving = ref(false);
+const tab = ref(0);
+const tabs: {label:string; fields: CharTagField[]}[] = [
+  {label:'基础',fields:['sex','age','apparentAge','height','weight','body']},
+  {label:'面容',fields:['face','features','eyes','eyeShape','brows','nose','lips']},
+  {label:'发肤',fields:['hair','hairStyle','bangs','beard','skin','texture','extra']},
+  {label:'体态',fields:['frame','shoulders','muscle','proportions','measurements','posture','demeanor','expression']},
+  {label:'更多',fields:['alias','role','fandom','outfit','accessories']},
+];
+const generated = shallowRef<Awaited<ReturnType<typeof generateProfile>>>();
+const gaps = computed(() => profileGaps(draft.value?.fields ?? {}));
+const editBody = ref<HTMLElement>();
+const errorText = ref('');
+function go(i:number) {
+  tab.value=i;
+  if (editBody.value) editBody.value.scrollTop=0;
+}
+function initEditor() {
+  generated.value = undefined;
+  errorText.value = '';
+  go(0);
+}
 // 弹窗内历史面板开关
 const historyOpen = ref(false);
 // 回滚确认
@@ -90,9 +111,9 @@ const FIELD_PLACEHOLDERS: Partial<Record<CharTagField, string>> = {
   sex: '如 1girl / 1boy',
   hair: '如 long black hair',
   eyes: '如 red eyes',
-  skin: '如 pale skin(可不填)',
+  skin: '如 fair skin',
   body: '如 petite, small breasts',
-  extra: '如 heterochromia(可不填)',
+  extra: '如 subtle dimples',
   outfit: '固定着装,可不填',
 };
 
@@ -108,7 +129,7 @@ const chatEntries = computed(() => {
   const entries = charTagLib.entries.filter(
     entry => charTagBaseNames.has(entry.name) || !globalNameSet.value.has(entry.name),
   );
-  // MVU 可以在 AI 第一次建档前提供角色，不能把这些资料写成手动底档或提升到全局。
+  // 提供尚未建档角色的入口，保存草稿后才进入正式角色库。
   const known = new Set(entries.map(e => linkedPerson(e)?.name ?? e.name));
   for (const p of latestPortraits.value.archive.people) {
     if (!known.has(p.name)) entries.push({
@@ -147,11 +168,10 @@ const editingHistory = computed<CharTagChangeRecord[]>(() => {
 });
 
 /** 卡片上的字段 chips:有字段用字段,整串模式回退 raw 文本(模板里分支)。 */
-function chipsOf(entry: CharTagEntry, linked = false): { label: string; value: string }[] {
+function chipsOf(entry: CharTagEntry): { label: string; value: string }[] {
   const chips: { label: string; value: string }[] = [];
-  const person = linked && linkedPerson(entry);
   for (const f of CHAR_TAG_FIELDS) {
-    const current = (person && archiveField(person, f)) || entry.fields[f]?.trim() || (f === 'age' ? ageOf(entry.nl) : '');
+    const current = entry.fields[f]?.trim() || (f === 'age' ? ageOf(entry.nl) : '');
     const value = f === 'age' && /^\d+$/.test(current) ? current + ' 岁' : current;
     if (value) chips.push({ label: CHAR_TAG_FIELD_LABELS[f], value });
   }
@@ -159,6 +179,7 @@ function chipsOf(entry: CharTagEntry, linked = false): { label: string; value: s
 }
 
 function openEntry(entry: CharTagEntry, scope: Scope) {
+  initEditor();
   editingName.value = entry.name;
   editingScope.value = scope;
   draftScope.value = scope;
@@ -175,6 +196,7 @@ function openEntry(entry: CharTagEntry, scope: Scope) {
 }
 
 function addEntry(scope: Scope = 'chat') {
+  initEditor();
   editingName.value = null;
   editingScope.value = scope;
   draftScope.value = scope;
@@ -298,6 +320,8 @@ const chatShown = computed(() => !chatCollapsed.value || !chatFoldable.value);
 const cardRefShown = computed(() => !cardRefCollapsed.value);
 
 function closeEntry() {
+  if (saving.value) return;
+  generated.value = undefined;
   editingName.value = null;
   draft.value = null;
   regenerating.value = false;
@@ -310,10 +334,31 @@ function markManual() {
   draftDesc.value = '';
 }
 
-function confirmEntry() {
+async function generateEnglish() {
   const d = draft.value;
-  if (!d) return;
-  if (editingName.value && JSON.stringify(d) === initialDraft.value) return closeEntry();
+  if (!d || regenerating.value || saving.value) return;
+  errorText.value = '';
+  regenerating.value = true;
+  try {
+    const result = await generateProfile(d);
+    if (draft.value !== d) return;
+    generated.value = result;
+    d.fields = { ...result.fields };
+    d.nl = result.nl;
+    d.raw = '';
+    draftSource.value = 'ai';
+    go(0);
+  } catch (e) {
+    if (draft.value === d) errorText.value=e instanceof Error ? e.message : '生成失败，原档案未修改';
+  } finally {
+    if (draft.value === d) regenerating.value=false;
+  }
+}
+
+async function confirmEntry() {
+  const d = draft.value;
+  if (!d || saving.value || regenerating.value) return;
+  if (!generated.value && editingName.value && JSON.stringify(d) === initialDraft.value) return closeEntry();
   const name = d.name.trim();
   if (!name) {
     toastr.warning('角色名不能为空', '柏宝绘');
@@ -329,6 +374,23 @@ function confirmEntry() {
   }
   if (!previewTag.value) {
     toastr.warning('至少填一个外貌字段(或整串 tag)', '柏宝绘');
+    return;
+  }
+  if (generated.value) {
+    if (gaps.value.length) {
+      go(tabs.findIndex(t=>t.fields.includes(gaps.value[0])));
+      errorText.value = '请补齐英文必填项 · ' + gaps.value.map(f=>CHAR_TAG_FIELD_LABELS[f]).join('、');
+      return;
+    }
+    saving.value=true;
+    try {
+      await generated.value.save(d);
+      toastr.success('英文角色档案已保存', '柏宝绘');
+    } catch(e) {
+      errorText.value = e instanceof Error ? e.message : '保存失败';
+      return;
+    } finally { saving.value = false; }
+    closeEntry();
     return;
   }
   const entryData: CharTagEntry = {
@@ -411,6 +473,7 @@ async function regenerateFromBook() {
       toastr.warning('模型没有返回该角色的 tag,请重试或手动填写', '柏宝绘');
       return;
     }
+    generated.value=undefined;
     const fields = { ...emptyCharFields(), ...result.fields };
     d.fields = fields;
     d.raw = '';
@@ -611,7 +674,7 @@ function sourceLabel(entry: CharTagEntry): string {
       <div class="bbi-fold-wrap" :class="{ 'is-collapsed': !chatShown }">
         <div class="bbi-fold-inner">
           <p class="bbi-field-hint">
-            MVU 联动时优先使用勾选的长期外貌。底档标记表示上次编辑来源，手动编辑后 AI 仍可更新。
+            {{ latestPortraits.profiles.length ? '点击角色，用勾选的 MVU 资料生成英文档案。保存后用于新画面。' : '仅在此聊天生效，AI 可按剧情更新固定外貌。' }}
           </p>
           <ul v-if="chatEntries.length" class="bbi-char-grid">
           <li v-for="entry in chatEntries" :key="entry.name" class="bbi-char-card">
@@ -623,7 +686,7 @@ function sourceLabel(entry: CharTagEntry): string {
                     class="bbi-char-pill"
                     :class="{ 'is-book': entry.source === 'book', 'is-ai': entry.source === 'ai' || linkedPerson(entry) }"
                   >
-                    {{ linkedPerson(entry) ? 'MVU 联动' : sourceLabel(entry) }}
+                    {{ !profileGaps(entry.fields).length ? '英文档案' : linkedPerson(entry) ? '待补全' : sourceLabel(entry) }}
                   </span>
                   <span v-if="globalNameSet.has(entry.name)" class="bbi-char-pill is-override" title="与全局库同名,当前聊天以本条为准">
                     覆盖全局
@@ -637,8 +700,8 @@ function sourceLabel(entry: CharTagEntry): string {
                   </span>
                 </span>
               </span>
-              <span v-if="chipsOf(entry, true).length" class="bbi-char-chips">
-                <span v-for="chip in chipsOf(entry, true)" :key="chip.label" class="bbi-chip" :title="chip.label">
+              <span v-if="chipsOf(entry).length" class="bbi-char-chips">
+                <span v-for="chip in chipsOf(entry)" :key="chip.label" class="bbi-chip" :title="chip.label">
                   {{ chip.value }}
                 </span>
               </span>
@@ -657,103 +720,61 @@ function sourceLabel(entry: CharTagEntry): string {
     <ModalMask :open="!!draft" @close="closeEntry">
       <div v-if="draft" class="bbi-modal bbi-char-modal" role="dialog" aria-modal="true" aria-label="编辑角色">
         <header class="bbi-modal-head">
-          <span class="bbi-modal-title">
-            {{ editingName ? '编辑角色' : '添加角色' }}
-            <span v-if="editingName" class="bbi-char-pill" :class="editingScope === 'global' ? 'is-global' : 'is-chat'">
-              {{ editingScope === 'global' ? '全局' : '本聊天' }}
-            </span>
-          </span>
+          <span class="bbi-modal-title">{{ editingName || '添加角色' }}</span>
+          <span class="profile-meter" :class="{ full: !gaps.length }">固定外貌 {{ FIXED_FIELDS.length - gaps.length }}/{{ FIXED_FIELDS.length }}</span>
           <button class="bbi-icon-mini" type="button" title="关闭" @click="closeEntry"><Icon name="close" /></button>
         </header>
-
-        <!-- 作用域:仅新建时可选;已有条目换层用底部「提升为全局 / 复制到本聊天」 -->
-        <div v-if="!editingName" class="bbi-modal-field">
-          <span class="bbi-modal-label">保存到</span>
-          <div class="bbi-segmented">
-            <button
-              class="bbi-seg"
-              :class="{ 'is-on': draftScope === 'chat' }"
-              type="button"
-              @click="draftScope = 'chat'"
-            >
-              本聊天
-            </button>
-            <button
-              class="bbi-seg"
-              :class="{ 'is-on': draftScope === 'global' }"
-              type="button"
-              @click="draftScope = 'global'"
-            >
-              全局
-            </button>
-          </div>
-          <span class="bbi-field-hint">
-            {{ draftScope === 'global' ? '全局:所有聊天生效,AI 不会修改,tag 有问题需手动改。' : '本聊天:仅当前聊天,AI 可随剧情自动变更。' }}
-          </span>
+        <div v-if="linkedDraft" class="profile-generate">
+          <button type="button" class="bbi-btn bbi-btn-primary" :disabled="regenerating || saving" @click="generateEnglish">
+            <Icon name="sparkles" />
+            {{ regenerating ? '正在生成…' : 'AI 生成英文档案' }}
+          </button>
+          <small>{{ generated ? '待保存' : 'MVU · ' + latestPortraits.floor + ' 楼' }}</small>
         </div>
-
-        <label class="bbi-modal-field">
-          <span class="bbi-modal-label">角色名</span>
-          <input v-model="draft.name" class="bbi-input" placeholder="与正文/柏宝书中的名字一致" @input="markManual" />
-        </label>
-        <span class="bbi-field-hint">按这个名字去正文和柏宝书角色参考里匹配;AI 引用时也用它(@角色名)。改名不会自动跟随。</span>
-
-        <MvuArchivePanel v-if="linkedDraft" :key="linkedDraft.name" :person="linkedDraft" :floor="latestPortraits.floor" />
-        <div class="bbi-modal-field">
-          <span class="bbi-modal-label">{{ linkedDraft ? '备用底档 · ' + (editingBase ? sourceLabel(editingBase) : '尚未建立') : '外貌字段' }}</span>
-          <span v-if="linkedDraft" class="bbi-field-hint">未勾选或退出联动时使用下方底档。要覆盖联动值，可在手动精调中锁定字段。</span>
-          <details v-for="(group,i) in FIELD_GROUPS" :key="group.name" :open="i === 0 && !linkedDraft" class="field-group">
-            <summary>{{ group.name }} · {{ group.fields.filter(f => draft?.fields[f]).length }}</summary>
-          <div class="bbi-char-form">
-            <label
-              v-for="f in group.fields"
-              :key="f"
-              class="bbi-char-form-row"
-              :class="{ 'is-wide': f === 'outfit' }"
-            >
-              <span class="bbi-char-form-label">{{ CHAR_TAG_FIELD_LABELS[f] }}</span>
-              <input
-                v-model="draft.fields[f]"
-                class="bbi-input"
-                :placeholder="FIELD_PLACEHOLDERS[f] || '可选 · 英文外貌词'"
-                @input="markManual"
-              />
+        <p v-if="errorText" class="profile-error" role="alert">{{ errorText }}</p>
+        <div v-if="!editingName" class="new-profile">
+          <input v-model="draft.name" class="bbi-input" aria-label="角色名" placeholder="角色名" @input="markManual" />
+          <select v-model="draftScope" class="bbi-input" aria-label="保存到">
+            <option value="chat">本聊天</option><option value="global">全局</option>
+          </select>
+        </div>
+        <div class="profile-tabs" role="group" aria-label="档案分组">
+          <button v-for="(g,i) in tabs" :key="g.label" :aria-pressed="i === tab" type="button" @click="go(i)">
+            {{ g.label }}
+          </button>
+        </div>
+        <div ref="editBody" class="profile-body">
+          <div v-for="(group,i) in tabs" v-show="i === tab" :key="group.label" class="bbi-char-form">
+            <label v-if="i === 4 && editingName" class="bbi-char-form-row">
+              <span>角色名</span><input v-model="draft.name" class="bbi-input" :disabled="!!generated || regenerating || saving" @input="markManual" />
+            </label>
+            <label v-for="f in group.fields" :key="f" class="bbi-char-form-row">
+              <span>{{ CHAR_TAG_FIELD_LABELS[f] }}</span>
+              <input v-model="draft.fields[f]" class="bbi-input" :data-field="f"
+                :aria-required="FIXED_FIELDS.includes(f)" :disabled="regenerating || saving"
+                :placeholder="FIXED_FIELDS.includes(f) ? 'AI 补全' : FIELD_PLACEHOLDERS[f] || '可选'"
+                @input="markManual" />
             </label>
           </div>
-          </details>
-        </div>
-        <span class="bbi-field-hint">别名和身份仅用于识别与写词。日常穿着与动作跟随剧情，固定特征填英文。</span>
-
-        <label class="bbi-modal-field">
-          <span class="bbi-modal-label">整串模式(可选)</span>
-          <BbiTextarea
-            v-model="draft.raw"
-            :rows="2"
-            :max-rows="6"
-            mono
-            placeholder="留空则用上面的字段拼接;填了整串且字段全空时,以整串为准(旧数据格式)"
-            @input="markManual"
-          />
-        </label>
-
-        <label class="bbi-modal-field">
-          <span class="bbi-modal-label">自然语言外貌(可选)</span>
-          <BbiTextarea
-            v-model="draft.nl"
-            :rows="2"
-            :max-rows="4"
-            mono
-            placeholder="一句连贯英文外貌描述,自然语言模式下替换 nl 里的 @角色名 用;留空则用 tag 串替换"
-            @input="markManual"
-          />
-        </label>
-
-        <div class="bbi-char-preview">
-          <span class="bbi-field-label">{{ linkedDraft ? '备用底档 tag 预览' : '最终 tag 预览' }}</span>
-          <code class="bbi-char-preview-tag">{{ previewTag || '(空)' }}</code>
-          <span v-if="draftIsRaw" class="bbi-char-preview-mode">整串模式</span>
-        </div>
-
+          <template v-if="tab === 4">
+            <label class="bbi-modal-field">
+              <span class="bbi-modal-label">英文外貌描述</span>
+              <BbiTextarea v-model="draft.nl" :rows="3" :max-rows="6" :disabled="regenerating || saving" placeholder="AI 建档时一并生成" @input="markManual" />
+            </label>
+            <details v-if="linkedDraft?.parts.length" class="profile-detail">
+              <summary>分部位外观 · {{ linkedDraft.parts.length }} 项</summary>
+              <p v-for="part in generated?.parts ?? linkedDraft.parts" :key="part.part">
+                {{ part.part }} · {{ part.tag || part.value }}
+              </p>
+            </details>
+            <details class="profile-detail">
+              <summary>查看英文标签{{ draftIsRaw ? ' · 整串模式' : '' }}</summary>
+              <code>{{ previewTag || '尚未填写' }}</code>
+              <label v-if="!generated" class="bbi-modal-field">
+                <span class="bbi-modal-label">旧版整串（字段全空时使用）</span>
+                <BbiTextarea v-model="draft.raw" :rows="2" :max-rows="5" mono :disabled="regenerating || saving" @input="markManual" />
+              </label>
+            </details>
         <!-- 变更历史:仅本聊天条目;全局条目无历史(AI 不可改,手动编辑不留痕) -->
         <div v-if="editingHistory.length" class="bbi-char-history">
           <button class="bbi-char-history-toggle" type="button" @click="historyOpen = !historyOpen">
@@ -778,41 +799,20 @@ function sourceLabel(entry: CharTagEntry): string {
           </ul>
         </div>
 
+            <div class="profile-tools">
+              <button class="bbi-btn bbi-btn-sm" type="button" :disabled="regenerating || saving" @click="regenerateFromBook">从柏宝书生成</button>
+              <button v-if="editingName && hasBase && editingScope === 'chat'" class="bbi-btn bbi-btn-sm" type="button" @click="askPromote">提升为全局</button>
+              <button v-if="editingName && editingScope === 'global'" class="bbi-btn bbi-btn-sm" type="button" @click="copyToChat">复制到本聊天</button>
+              <button v-if="editingName && hasBase" class="bbi-btn bbi-btn-sm bbi-btn-danger" type="button" @click="askRemove">删除</button>
+            </div>
+          </template>
+        </div>
         <footer class="bbi-modal-foot">
-          <button v-if="editingName && hasBase" class="bbi-btn bbi-btn-danger" type="button" @click="askRemove">
-            <Icon name="trash" /> 删除
+          <button class="bbi-btn" type="button" :disabled="saving" @click="closeEntry">取消</button>
+          <button class="bbi-btn bbi-btn-primary" type="button" :disabled="regenerating || saving" @click="confirmEntry">
+            {{ saving ? '保存中…' : '保存档案' }}
           </button>
-          <span class="bbi-modal-foot-spacer"></span>
-          <button
-            v-if="editingName && hasBase && editingScope === 'chat'"
-            class="bbi-btn"
-            type="button"
-            title="把当前外貌快照进全局库,所有聊天生效;本聊天副本与变更记录将清除"
-            @click="askPromote"
-          >
-            <Icon name="star" /> 提升为全局
-          </button>
-          <button
-            v-if="editingName && editingScope === 'global'"
-            class="bbi-btn"
-            type="button"
-            title="复制为本聊天副本:之后本聊天以副本为准,AI 可对其变更"
-            @click="copyToChat"
-          >
-            <Icon name="copy" /> 复制到本聊天
-          </button>
-          <button
-            class="bbi-btn"
-            type="button"
-            title="读取柏宝书最新状态里该角色的外貌,重新转换成字段"
-            :disabled="regenerating"
-            @click="regenerateFromBook"
-          >
-            <Icon name="refresh" /> {{ regenerating ? '生成中…' : '从柏宝书生成' }}
-          </button>
-          <button class="bbi-btn bbi-btn-primary" type="button" @click="confirmEntry">完成</button>
         </footer>
-
         <ConfirmDialog
           v-model:open="confirmDeleteOpen"
           title="删除角色"
@@ -1092,34 +1092,79 @@ function sourceLabel(entry: CharTagEntry): string {
   color: var(--bbi-ink-muted);
 }
 
-/* —— 弹窗加宽,容纳两列字段表单 —— */
 .bbi-char-modal {
-  max-width: 600px;
+  max-width: 530px;
+  max-height: 92dvh;
+  gap: 12px;
+  overflow: hidden;
 }
-
-/* —— 字段表单:两列网格,固定着装独占一行 —— */
-.field-group { border-bottom:1px solid var(--bbi-line); padding: 6px 0 10px; }
-.field-group summary { font-weight:600; cursor:pointer; color:var(--bbi-ink-soft); padding:6px 0; }
-.bbi-char-form {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px 12px;
+.bbi-char-modal .bbi-modal-head {
+  position: static;
+  margin: 0;
+  padding: 0;
+  gap: 8px;
 }
-.bbi-char-form-row {
+.bbi-char-modal .bbi-modal-title {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 17px;
+}
+.profile-meter, .profile-generate small { font-size: 12px; color: var(--bbi-ink-muted); }
+.profile-meter.full { color: var(--bbi-accent); }
+.profile-generate, .new-profile, .profile-tabs, .profile-tools {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
+  align-items: center;
+  gap: 8px;
 }
-.bbi-char-form-row.is-wide {
-  grid-column: 1 / -1;
+.profile-generate { justify-content: space-between; }
+.profile-generate .bbi-btn { min-height: 38px; }
+.new-profile .bbi-input { min-width: 0; }
+.new-profile select { width: 7em; }
+.profile-tabs {
+  background: var(--bbi-surface-2);
+  border-radius: var(--bbi-radius-sm);
+  gap: 2px;
+  padding: 3px;
 }
-.bbi-char-form-label {
-  font-size: 12px;
-  font-weight: 600;
+.profile-tabs button {
+  flex: 1;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  min-height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--bbi-radius-sm);
+  color: var(--bbi-ink-soft);
+  background: none;
+}
+.profile-tabs [aria-pressed=true] { background: var(--bbi-surface); color: var(--bbi-accent); font-weight: 600; }
+.profile-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 1px; }
+.profile-body > * + * { margin-top: 10px; }
+.profile-body > .bbi-char-form { margin: 0; }
+.bbi-char-form { display: grid; gap: 8px; }
+.bbi-char-form-row {
+  display: grid;
+  grid-template-columns: 5.6em minmax(0, 1fr);
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
   color: var(--bbi-ink-soft);
 }
-
+.bbi-char-form-row .bbi-input { min-width: 0; width: 100%; font-size: 13px; min-height: 36px; }
+.profile-tools { flex-wrap: wrap; }
+.profile-detail { padding: 6px 0; overflow-wrap: anywhere; font-size: 13px; }
+.profile-detail summary { cursor: pointer; color: var(--bbi-accent); }
+.profile-detail code { display:block; margin: 6px 0; white-space: normal; }
+.profile-error { font-size: 12px; color: var(--bbi-warning); margin:0; max-height: 5em; overflow:auto; }
+.bbi-char-modal .bbi-modal-foot { flex: none; display: grid; grid-template-columns: 1fr 1.6fr; }
+.bbi-char-modal .bbi-modal-foot button { min-height: 38px; }
+@media(max-width:480px){
+  .bbi-char-modal { padding:14px; gap:10px; width:calc(100vw - 20px); flex: none; }
+  .bbi-char-form-row { grid-template-columns: 5em minmax(0, 1fr); }
+}
 /* —— 弹窗内历史面板 —— */
 .bbi-char-history {
   display: flex;

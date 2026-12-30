@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { lockedCharTagNames, CHAR_TAG_FIELD_LABELS as labels } from '@/state/charTags';
+import { charTagLib, lockedCharTagNames, CHAR_TAG_FIELD_LABELS as labels } from '@/state/charTags';
 import {
   changeMvuChoices,
   NPC_SCOPE,
@@ -93,7 +93,7 @@ function set(items: Row[], enabled: boolean | null) {
 
 // 与真正交给写词模型的快照同源，保留中文标签，省略空值和未选资料。
 const preview = computed(() =>
-  mvuReference(selectedPortraits(targets.value), lockedCharTagNames()).map((p) => ({
+  mvuReference(selectedPortraits(targets.value), lockedCharTagNames(), charTagLib.entries).map((p) => ({
     name: p.name,
     lines: [
       ...(p.aliases.length ? [['别名', p.aliases.join('、')]] : []),
@@ -180,7 +180,7 @@ const preview = computed(() =>
     <details class="preview">
       <summary>发送预览 · {{ preview.length }} 人</summary>
       <p class="bbi-field-hint">
-        仅预览所选人物的 MVU 资料。姓名用于匹配，空值和未知值跳过。角色档案、手动锁定和正文另行生效。
+        这里展示写词时补充的 MVU 资料。已有完整英文档案的固定外貌不再重复发送，建档时仍读取勾选项。
       </p>
       <section v-for="(p, i) in preview" :key="i">
         <strong>{{ p.name }}</strong>

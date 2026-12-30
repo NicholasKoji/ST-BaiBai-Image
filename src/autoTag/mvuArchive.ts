@@ -1,9 +1,8 @@
-import { CHAR_TAG_FIELDS, type CharTagEntry, type CharTagField } from '@/state/charTags';
+import { CHAR_TAG_FIELDS, type CharTagEntry } from '@/state/charTags';
 import { followsMvu, type PortraitSettings } from '@/state/portraitSettings';
 import type { STMessage } from '@/st/context';
 import { splitAliases, type FieldValues, type Portrait } from './mvu';
 import type { ImagePlan } from './protocol';
-import { translated } from './portraits';
 
 export const ARCHIVE_KEY = 'bbiMvuArchive';
 
@@ -78,11 +77,16 @@ interface Task {
   assign: (s: string) => void;
 }
 const literal = ['age', 'apparentAge', 'height', 'weight', 'sex'];
-export function translationTasks(archive: MvuArchive, regenerate?: string): Task[] {
+export function translationTasks(
+  archive: MvuArchive,
+  regenerate?: string,
+  complete = new Set<string>(),
+): Task[] {
   const tasks: Task[] = [];
   for (const p of archive.people) {
     if (regenerate && p.name !== regenerate) continue;
     for (const f of CHAR_TAG_FIELDS) {
+      if (complete.has(p.name)) continue;
       const value = p.fields[f];
       if (!value || literal.includes(f) || (!regenerate && (p.tags[f] || !/[\u3400-\u9fff]/.test(value))))
         continue;
@@ -167,10 +171,4 @@ export function archiveForEntry(archive: MvuArchive, entry: CharTagEntry) {
   const aliases = [...splitAliases(entry.fields.alias), ...splitAliases(entry.name)];
   const matches = archive.people.filter((p) => aliases.includes(p.name));
   return matches.length === 1 ? matches[0] : undefined;
-}
-
-export function archiveField(person: ArchivedPerson, field: CharTagField) {
-  const raw = person.fields[field];
-  if (!raw) return '';
-  return person.tags[field] || (literal.includes(field) ? raw : translated(field, raw) || raw);
 }

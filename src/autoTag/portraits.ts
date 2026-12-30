@@ -3,6 +3,7 @@ import {
   CHAR_TAG_FIELD_LABELS,
   CHAR_TAG_FIELDS,
   charFieldsEmpty,
+  profileGaps,
   fieldTag,
   type CharTagEntry,
   type CharTagField,
@@ -16,6 +17,7 @@ export interface PortraitContext {
   people: Portrait[];
   config: PortraitSettings;
   locked: ReadonlySet<string>;
+  entries?: CharTagEntry[];
 }
 export const sourceLabels = {
   p: '手动锁定',
@@ -43,15 +45,21 @@ export function positionedPortraits(ctx: PortraitContext, ops: PositionedCharOp[
   };
 }
 
-export function mvuReference(people: Portrait[], locked: ReadonlySet<string>) {
-  return people.map((p) => (locked.has(p.name) ? { ...p, fields: {}, parts: undefined, tags: undefined } : p));
+export function mvuReference(people: Portrait[], locked: ReadonlySet<string>, entries: CharTagEntry[] = []) {
+  return people.map(p => {
+    const entry = uniqueMatch(entries, p.name, aliasesOf);
+    if (locked.has(p.name) || (entry && locked.has(entry.name))) return { ...p, fields: {}, parts: undefined, tags: undefined };
+    if (!entry || profileGaps(entry.fields).length) return p;
+    // 成档后固定外貌由原生角色库提供。分部位译词仅供写词模型按镜头判断。
+    return {...p, fields:{}, tags:undefined, parts:p.parts?.map(x => ({part:x.part, value:x.tag || x.value}))};
+  });
 }
 
-export function portraitReference({ people, config, locked }: PortraitContext): string {
+export function portraitReference({ people, config, locked, entries }: PortraitContext): string {
   const pins = config.mode === 'manual' ? config.pins.filter((p) => !locked.has(p.name)) : [];
-  const active = mvuReference(people, locked);
+  const active = mvuReference(people, locked, entries);
   return [
-    '【人物外貌补充规则】只依据明确资料建档，缺失信息不猜。已有档案的永久变化按正文位置生效。不把镜头状态、换装或表情写入长期档案。',
+    '【人物外貌补充规则】新建档案按身份与体态推断缺失的固定字段。已有完整英文档案优先照用，永久变化按正文位置生效。不把镜头状态、换装或表情写入长期档案。',
     'fields 可用键 ' +
       CHAR_TAG_FIELDS.map((f) => f + '=' + CHAR_TAG_FIELD_LABELS[f]).join('、') +
       '。age 是实际年龄数字，apparentAge 是设定明确的外观年龄，height 厘米，weight 公斤。保留别名原文，其余外貌写简短英文 tag。每个人的年龄、脸型、体态和气质只描述在自己的人物栏，勿串人。',
@@ -59,7 +67,7 @@ export function portraitReference({ people, config, locked }: PortraitContext): 
     active.some((p) => p.parts?.length)
       ? 'parts 是已选的分部位固定外观，tag 是对应译词。只在镜头确实可见时参考对应部位，不改变取景或穿着。不得混入通用外貌、nl 档案或 changes。details 中的当前状态只管本楼，不得改写 parts。'
       : '',
-    active.length ? '快照 fields 中的长期外貌由插件独立同步，tags 为已有译词。手动锁定优先。不要为同步而重复上报 changes，只有剧情明确发生的永久变化才上报。' : '',
+    active.length ? '手动锁定优先。fields 用于辅助建档，tags 为以往译词。已有完整档案的外貌沿用角色库。' : '',
     active.some((p) => p.details?.length)
       ? 'details 是用户选中的本楼补充资料。只提炼与当前画面相关的可见细节，结合语境表达为各自的外貌、衣着、神态或动作。不要照抄字段名、心理活动或数值，不写入长期档案。'
       : '',
@@ -197,7 +205,8 @@ export function composePortrait(
   const fixed = locked.has(name);
   const pins =
     !fixed && config.mode === 'manual' ? config.pins.find((p) => p.name === name)?.fields : undefined;
-  const mvu = !fixed ? record?.fields : undefined;
+  const complete = entry && !profileGaps(entry.fields).length;
+  const mvu = !fixed && !complete ? record?.fields : undefined;
   const base = entry?.fields;
   const age =
     ageOf(pins?.age) || ageOf(mvu?.age) || ageOf(base?.age) || ageOf(entry?.nl) || ageOf(entry?.raw);
@@ -242,6 +251,7 @@ export function composePortrait(
       stored = base?.[f];
     const v = f === 'age' ? age : pin || live || stored;
     if (!v) continue;
+    if (f === 'apparentAge' && v === age) continue;
     const val = translated(f, v);
     const derived =
       !pin &&

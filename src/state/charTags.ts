@@ -32,6 +32,19 @@ export const CHAR_TAG_FIELD_LABELS: Record<CharTagField, string> = {
   outfit: '固定着装', accessories: '固定配饰',
 };
 export const CHAR_TAG_FIELDS: readonly CharTagField[] = Object.keys(CHAR_TAG_FIELD_LABELS) as CharTagField[];
+export const FIXED_FIELDS = CHAR_TAG_FIELDS.filter(f =>
+  !['alias', 'role', 'fandom', 'outfit', 'accessories'].includes(f));
+
+export function profileGaps(fields: Partial<Record<CharTagField, string>>) {
+  return FIXED_FIELDS.filter(f => {
+    const value = fields[f]?.trim() ?? '';
+    if (!value || /[^\x20-\x7e]|[<>]|^(?:n\/?a|nil|unknown|null|none|unspecified|undefined|tbd|not (?:specified|applicable))$/i.test(value)) return true;
+    if (f === 'age') return !/^\d{1,3}$/.test(value) || !Number(value);
+    if (f === 'height' || f === 'weight') return !/^\d{1,3}(?:\.\d+)?(?:\s*(?:cm|kg))?$/i.test(value) || !parseFloat(value);
+    if (f === 'apparentAge') return !/\d/.test(value);
+    return !/[a-z]/i.test(value);
+  });
+}
 
 export function ageOf(value = ''): string {
   if (/^-/.test(value.trim())) return '';
@@ -76,6 +89,8 @@ export interface CharTagEntry {
 
 export interface CharTagNewOp {
   kind: 'new';
+  /** 用户确认或 AI 补全的整份档案。同名时更新字段，重写同楼时保留。 */
+  profile?: true;
   name: string;
   fields: Record<CharTagField, string>;
   raw: string;
@@ -174,7 +189,8 @@ export function charFieldsEmpty(fields: Record<CharTagField, string>): boolean {
 
 export function buildEntryTag(entry: Pick<CharTagEntry, 'fields' | 'raw'>): string {
   if (entry.raw.trim() && charFieldsEmpty(entry.fields)) return entry.raw.trim();
-  return CHAR_TAG_FIELDS.map(field => fieldTag(field, (entry.fields[field] ?? '').trim()))
+  return CHAR_TAG_FIELDS.map(field => field === 'apparentAge' && entry.fields.age === entry.fields.apparentAge
+    ? '' : fieldTag(field, (entry.fields[field] ?? '').trim()))
     .filter(Boolean)
     .join(', ');
 }
@@ -274,6 +290,7 @@ function normalizeAutoOp(raw: unknown): CharTagAutoOp | null {
     if (!rawTag && charFieldsEmpty(fields)) return null;
     return {
       kind: 'new',
+      ...(value.profile === true ? { profile: true as const } : {}),
       name,
       fields,
       raw: rawTag,
@@ -360,7 +377,17 @@ export function applyCharTagOps(
     // 锁定角色(全局库)不接受 AI changes:无论 new 还是 set 一律丢弃
     if (locked?.has(op.name)) continue;
     if (op.kind === 'new') {
-      if (out.some(entry => entry.name === op.name)) continue;
+      const prior = out.find(entry => entry.name === op.name);
+      if (prior) {
+        if (!op.profile) continue;
+        for (const field of [...CHAR_TAG_FIELDS, 'raw', 'nl'] as const) {
+          const from = field === 'raw' || field === 'nl' ? prior[field] : prior.fields[field];
+          const to = field === 'raw' || field === 'nl' ? op[field] : op.fields[field];
+          if (from !== to) pushHistory(prior, { field, from, to, reason: op.reason, floor, at: op.at });
+        }
+        Object.assign(prior, { fields: { ...op.fields }, raw: op.raw, nl: op.nl, source: op.source, desc: '' });
+        continue;
+      }
       const entry: CharTagEntry = {
         name: op.name,
         fields: { ...op.fields },
@@ -424,6 +451,12 @@ export function deriveCharTags(
 export function charTagsBeforeFloor(floor: number): CharTagEntry[] {
   const chat = getContext()?.chat ?? [];
   return deriveCharTags(mergedSeedEntries(), chat, floor, lockedCharTagNames());
+}
+
+export function savedProfiles(message: STMessage | undefined): CharTagNewOp[] {
+  const delta = readCharTagFloorDelta(message);
+  if (!delta || !message || delta.swipe !== activeSwipe(message)) return [];
+  return delta.ops.filter((op): op is CharTagNewOp => op.kind === 'new' && !!op.profile);
 }
 
 export function makeCharTagFloorDelta(ops: CharTagAutoOp[], swipe: number): CharTagFloorDelta | undefined {

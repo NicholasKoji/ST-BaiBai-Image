@@ -1,6 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { portraitSession, readPortraitSettings, type PortraitSettings } from '@/state/portraitSettings';
-import { saveArchive, syncPortraits } from '@/state/mvuSync';
+import { saveArchive, syncPortraits, generateProfile } from '@/state/mvuSync';
+import {
+  FIXED_FIELDS,
+  emptyCharFields,
+  deriveCharTags,
+  savedProfiles,
+  profileGaps,
+  charTagLib,
+} from '@/state/charTags';
+import { readCompletion } from './englishProfile';
+import { buildNaiParameters } from '@/backends/nai';
+import { effectiveNai } from '@/state/settings';
 import type { STContext, STMessage } from '@/st/context';
 import { changeMvuChoices, mvuProfiles, portraitsFrom } from './mvu';
 import { composePortrait, portraitReference } from './portraits';
@@ -76,10 +87,98 @@ function context() {
 }
 afterEach(() => {
   vi.unstubAllGlobals();
+  charTagLib.entries = [];
   portraitSession.chatId = '';
 });
 
 describe('MVU long-term appearance', () => {
+  const draft = () => ({ name: '林', fields: emptyCharFields(), raw: '', nl: '' });
+  const design = () => ({
+    fields: {
+      ...Object.fromEntries(FIXED_FIELDS.map((f) => [f, 'distinct feature'])),
+      age: '44',
+      apparentAge: '36',
+      height: 188,
+      weight: '68',
+      sex: '1boy',
+      proportions: 'long torso',
+      measurements: 'balanced waist and chest',
+      muscle: 'defined arms',
+      features: 'refined features',
+      outfit: 'unwanted coat',
+      accessories: 'hat',
+    },
+    nl: 'A man with refined features.',
+    parts: { p0: 'light spot', p1: 'fine lines' },
+  });
+  it('writes a complete English profile to the real library only on save, and uses it in NAI', async () => {
+    const ctx = context();
+    const model = design();
+    const first = { ...model, fields: { ...model.fields, muscle: '缺项', proportions: '' } };
+    ctx.generateRaw.mockResolvedValueOnce(JSON.stringify(first)).mockResolvedValueOnce(
+      JSON.stringify({
+        fields: { muscle: 'defined arms', proportions: 'long torso' },
+      }),
+    );
+    const result = await generateProfile(draft());
+    expect(FIXED_FIELDS.length).toBe(28);
+    expect(ctx.generateRaw).toHaveBeenCalledTimes(2);
+    expect(ctx.saveChat).not.toHaveBeenCalled();
+    expect(JSON.stringify(ctx.generateRaw.mock.calls[0])).not.toMatch(/TEMP_|CLOTHING|THOUGHT|OTHER_PERSON/);
+    expect(profileGaps(result.fields)).toEqual([]);
+    expect(result.fields).toMatchObject({
+      age: '36',
+      height: '175',
+      weight: '68',
+      muscle: 'defined arms',
+      outfit: '',
+      accessories: '',
+    });
+    const edited = { ...draft(), fields: result.fields, nl: result.nl };
+    await result.save(edited);
+    expect(savedProfiles(ctx.chat[0])).toHaveLength(1);
+    expect(ctx.saveChat).toHaveBeenCalledOnce();
+    expect(previousArchive(ctx.chat, 0)?.people[0].parts[0].tag).toBe('light spot');
+    expect(charTagLib.entries[0].fields).toEqual(result.fields);
+    const base = { ...draft(), source: 'manual' as const, desc: '', history: [] };
+    const reload = deriveCharTags([base], JSON.parse(JSON.stringify(ctx.chat)));
+    expect(reload[0].history.some((h) => h.field === 'muscle')).toBe(true);
+    expect(deriveCharTags([base], ctx.chat, 0)[0].fields.muscle).toBe('');
+    const cast = composePortrait(
+      { name: '林', tag: 'smile', nl: '', visual: { features: 'wrong phrase' } },
+      reload,
+      { people, locked: new Set(), config: cfg },
+    );
+    const params = buildNaiParameters(
+      { ...effectiveNai(), model: 'nai-diffusion-5-full' },
+      { prompt: 'park', characters: [cast], seed: 1 },
+    );
+    const actual = JSON.stringify(params.v4_prompt);
+    expect(actual).toContain('long torso');
+    expect(actual).toContain('defined arms');
+    expect(actual).toContain('balanced waist and chest');
+    expect(actual).not.toMatch(/wrong phrase|light spot|looks 36|[\u3400-\u9fff]/);
+  });
+  it('honors pinned values, preserves optional identity, and rejects invalid translations', () => {
+    const input = draft();
+    input.fields.alias = '小林';
+    const bad = { ...design(), fields: { ...design().fields, measurements: 'N/A', beard: '中文' } };
+    const result = readCompletion(bad, make().people[0], input, { age: '48', hair: 'black hair' });
+    expect(result.fields).toMatchObject({ age: '48', hair: 'black hair', alias: '小林' });
+    expect(result.missing).toEqual(expect.arrayContaining(['measurements', 'beard']));
+  });
+  it('preserves the first actor when saving another and rejects stale drafts', async () => {
+    const ctx = context();
+    ctx.generateRaw.mockResolvedValue(JSON.stringify(design()));
+    const first = await generateProfile(draft());
+    const stale = await generateProfile(draft());
+    await first.save({ ...draft(), fields: first.fields, nl: first.nl });
+    await expect(stale.save({ ...draft(), fields: first.fields, nl: first.nl })).rejects.toThrow('变化');
+    const second = await generateProfile({ ...draft(), name: '何' });
+    await second.save({ ...draft(), name: '何', fields: second.fields, nl: second.nl });
+    expect(savedProfiles(ctx.chat[0]).map((op) => op.name)).toEqual(['林', '何']);
+    expect(charTagLib.entries).toHaveLength(2);
+  });
   it('persists each selected appearance independently, never the state or clothing', () => {
     const archive = make();
     expect(archive.people[0].fields).toMatchObject({
@@ -194,10 +293,11 @@ describe('MVU long-term appearance', () => {
     expect(prompt).not.toMatch(/TEMP_|THOUGHT|CLOTHING|高挑/);
     expect(prompt).toContain('细线状印记');
     expect(applyTranslations(tasks, { unknown: 'ok', v0: '<tag>' })).toBe(0);
-    await syncPortraits('林');
-    expect(ctx.generateRaw).toHaveBeenCalledOnce();
-    expect(ctx.saveChat).toHaveBeenCalledOnce();
-    expect(previousArchive(ctx.chat, 0)?.people[0].tags.features).toBe('refined features');
+    await expect(generateProfile({ name: '林', fields: emptyCharFields(), raw: '', nl: '' })).rejects.toThrow(
+      '未补齐',
+    );
+    expect(ctx.generateRaw).toHaveBeenCalledTimes(2);
+    expect(ctx.saveChat).not.toHaveBeenCalled();
   });
   it('does not save an in-flight translation if the swipe changes; rolls back on failed save', async () => {
     const ctx = context();
@@ -205,7 +305,9 @@ describe('MVU long-term appearance', () => {
       ctx.chat[0].swipe_id = 1;
       return '{"mvuTags":{"v0":"lost"}}';
     });
-    await syncPortraits('林');
+    await expect(generateProfile({ name: '林', fields: emptyCharFields(), raw: '', nl: '' })).rejects.toThrow(
+      '变化',
+    );
     expect(ctx.saveChat).not.toHaveBeenCalled();
     ctx.chat[0].swipe_id = 0;
     ctx.saveChat.mockRejectedValueOnce(new Error('failed'));

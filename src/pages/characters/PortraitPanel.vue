@@ -25,7 +25,7 @@ const modes = [
   {
     id: 'mvu',
     label: 'MVU 联动',
-    help: '勾选要交给写词模型的资料。每次按目标楼层取值，缺少快照时沿用角色档案。',
+    help: '勾选建档与写词资料。在「本聊天角色」中生成英文档案。穿着、状态仍随楼层更新。',
   },
   {
     id: 'manual',
@@ -149,7 +149,7 @@ function pin(key: CharTagField, raw: string) {
       </div>
       <button v-if="latest.profiles.length" type="button" class="bbi-btn bbi-btn-sm"
         :disabled="syncing || !latest.archive.people.length" @click="syncPortraits()">
-        立即同步全部角色 · 本地
+        同步本楼资料 · 不生成档案
       </button>
       <MvuFields
         v-if="latest.profiles.length"
