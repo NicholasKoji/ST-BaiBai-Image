@@ -8,6 +8,7 @@ import Icon from '@/components/Icon.vue';
 import ModalMask from '@/components/ModalMask.vue';
 import { fullNegativePrompt, fullPositivePrompt, characterCaption, naiSupportsCharacterPrompts } from '@/backends/nai';
 import { alignPortraits, composePortrait, sourceLabels } from '@/autoTag/portraits';
+import { floorCharacters } from '@/floor/characterPrompts';
 import { ageOf, charTagsBeforeFloor, lockedCharTagNames } from '@/state/charTags';
 import { getContext } from '@/st/context';
 import { portraitsFrom, readMvuSnapshot } from '@/autoTag/mvu';
@@ -33,6 +34,7 @@ const props = defineProps<{
   content: ImageTagContent;
   floor: number;
   chatId: string;
+  swipeId: number;
   /** 当前提示词下已有几张图(>1 时提示改提示词会收成一张)。 */
   historyCount: number;
   /** 后端是否已配置好(未配置时「应用并重新生成」不可点)。 */
@@ -125,11 +127,12 @@ const preview = computed(() => {
   const nai = effectiveNai();
   const next = draft.value;
   const supports = naiSupportsCharacterPrompts(nai.model);
+  const cast = supports ? floorCharacters(next.characters, props.chatId, props.floor, props.swipeId) : [];
   return {
     base: fullPositivePrompt(nai, next.tag, next.nl),
     negative: fullNegativePrompt(nai),
     model: nai.model, supports,
-    cast: supports ? next.characters.map(c => {
+    cast: cast.map(c => {
       const groups = new Map<string,string[]>();
       c.tag.split(',').forEach((v,i) => {
         const key = c.trace?.[i] as keyof typeof sourceLabels | undefined;
@@ -137,10 +140,20 @@ const preview = computed(() => {
         if (!groups.has(label)) groups.set(label, []);
         groups.get(label)!.push(v.trim());
       });
-      return { name:c.name, text:characterCaption(c), parts:Array.from(groups) };
-    }) : [],
+      return { name:c.name, text:characterCaption(c), parts:Array.from(groups),
+        profileCount: groups.get(sourceLabels.f)?.length ?? 0 };
+    }),
   };
 });
+
+// 调整镜头词时保留其它标签的来源，避免整行退回无标记的旧格式。
+function editTags(c: ImageCharacterPrompt, value: string) {
+  if (c.trace) {
+    const sources = new Map(c.tag.split(',').map((t, i) => [t.trim(), c.trace![i]]));
+    c.trace = value.split(',').map(t => sources.get(t.trim()) ?? 'u').join('');
+  }
+  c.tag = value;
+}
 
 // 旧图只在点击后更新草稿。不重新生成剧情，不修改档案。
 function fillAge() {
@@ -429,8 +442,8 @@ onBeforeUnmount(() => {
             placeholder="角色名"
           />
           <input
-            v-model="character.tag"
-            @input="character.trace = undefined"
+            :value="character.tag"
+            @input="editTags(character, ($event.target as HTMLInputElement).value)"
             class="bbi-input bbi-char-tag"
             type="text"
             placeholder="tag(如 girl, black hair)"
@@ -453,7 +466,7 @@ onBeforeUnmount(() => {
         <button class="bbi-btn bbi-btn-sm bbi-char-add" type="button" @click="addCharacter">
           <Icon name="plus" /> 添加角色
         </button>
-        <span class="bbi-field-hint">角色名与 tag 都填了才会生效,留空的行保存时自动丢弃。</span>
+        <span class="bbi-field-hint">角色名与 tag 都填了才会生效。出图时自动同步本楼完整档案，实际人物词见下方预览。</span>
       </div>
 
       <details v-if="preview" class="nai-preview">
@@ -464,7 +477,7 @@ onBeforeUnmount(() => {
         <p>{{ preview.base }}</p>
         <p v-if="!preview.supports && characters.length">当前模型不发送独立人物栏。</p>
         <template v-for="(item,i) in preview.cast" :key="i">
-          <h4>{{ i+1 }} · {{ item.name }}</h4>
+          <h4>{{ i+1 }} · {{ item.name }} · 档案标签 {{ item.profileCount }} 个</h4>
           <p>{{ item.text }}</p>
           <p v-for="[source,tags] in item.parts" :key="source" class="origin"><strong>{{source}}</strong> {{ tags.join(', ') }}</p>
         </template>

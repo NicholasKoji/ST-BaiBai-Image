@@ -80,7 +80,7 @@ export function portraitReference({ people, config, locked, entries }: PortraitC
     .join('\n');
 }
 
-function aliasesOf(e: CharTagEntry) {
+export function aliasesOf(e: CharTagEntry) {
   return [...splitAliases(e.fields.alias), ...splitAliases(e.name)];
 }
 const agePattern = /\b(?:age[d]?\s*:?\s*\d{1,3}|\d{1,3}[ -]*(?:years?[ -]*old|y\.?o\.?))\b/gi;
@@ -97,6 +97,8 @@ const tagKey = (s: string) => clean(s).toLowerCase().replaceAll('_', ' ');
 const faceShape =
   /\b(?:oval|oblong|round|square|heart[- ]shaped|diamond[- ]shaped|triangular|v[- ]shaped|rectangular) face\b/i;
 const facePriority: Record<string, number> = { p: 5, m: 4, t: 3, f: 2, a: 1, u: 0 };
+export const maturitySentence =
+  ' The face shows clear adult maturity, with defined cheekbones and subtle contours around the eyes.';
 
 /** 仅处理同一张图里已出现的人。旧图也可在编辑器显式应用，不改人物库。 */
 export function alignPortraits(cast: ImageCharacterPrompt[]): ImageCharacterPrompt[] {
@@ -114,6 +116,7 @@ export function alignPortraits(cast: ImageCharacterPrompt[]): ImageCharacterProm
       const shape = tagKey(chosen.text).match(faceShape)![0];
       nl = nl
         .replace(faceShape, shape)
+        .replace(/\ba (?=oval face|oblong face)/i, (m) => (m[0] === 'A' ? 'An ' : 'an '))
         .replace(/\ban (?=heart-shaped face|round face|square face)/i, (m) => (m[0] === 'A' ? 'A ' : 'a '));
       for (const t of shapes) {
         if (t !== chosen) t.text = tagKey(t.text).replace(faceShape, '').trim();
@@ -132,10 +135,8 @@ export function alignPortraits(cast: ImageCharacterPrompt[]): ImageCharacterProm
         (word) => !tags.some((t) => tagKey(t.text) === word),
       );
       tags.splice(at < 0 ? tags.length : at + 1, 0, ...additions.map((text) => ({ text, source: 'd' })));
-      if (nl)
-        nl =
-          nl.trimEnd().replace(/([^.!?])$/, '$1.') +
-          ' The face shows clear adult maturity, with defined cheekbones and subtle contours around the eyes.';
+      if (nl && !nl.endsWith(maturitySentence))
+        nl = nl.trimEnd().replace(/([^.!?])$/, '$1.') + maturitySentence;
     }
     const kept = tags.filter((t) => t.text);
     const tag = kept.map((t) => t.text).join(', ');
@@ -189,7 +190,7 @@ export function visualFields(raw: unknown): FieldValues | undefined {
   return Object.keys(result).length ? result : undefined;
 }
 
-/** 只合并已经入镜的角色。结果在写回 bbi_image 前冻结，重绘不会读取未来楼层。 */
+/** 仅合并镜头内的人物。写词与重绘都由调用方提供对应楼层的档案。 */
 export function composePortrait(
   input: ImageCharacterPrompt,
   entries: CharTagEntry[],
@@ -211,6 +212,7 @@ export function composePortrait(
   const age =
     ageOf(pins?.age) || ageOf(mvu?.age) || ageOf(base?.age) || ageOf(entry?.nl) || ageOf(entry?.raw);
   const height = pins?.height || mvu?.height || base?.height;
+  const weight = pins?.weight || mvu?.weight || base?.weight;
   const tagParts: string[] = [],
     sources: Source[] = [];
   const seen = new Set<string>(),
@@ -235,7 +237,8 @@ export function composePortrait(
         (removed.has(key) ||
           pinnedConflict(key) ||
           (age && (ageOf(item) || /^age[d]?\s*\d+/i.test(item))) ||
-          (height && /^\d+\s*cm$/i.test(item)) ||
+          (height && /^\d+(?:\.\d+)?\s*cm$/i.test(item)) ||
+          (weight && /^\d+(?:\.\d+)?\s*kg$/i.test(item)) ||
           (['girl', 'boy'].includes(key) && (seen.has('boy') || seen.has('girl'))))
       )
         continue;

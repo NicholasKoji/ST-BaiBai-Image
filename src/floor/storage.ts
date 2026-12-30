@@ -30,8 +30,10 @@ export interface BbiImageEntry {
   generationId: string;
   /** ST 静态路径 /user/images/... 或旧 /user/files/...（<img src> 直接引用）。 */
   path: string;
-  /** 生成时使用的完整 tag 原文（含 <bbi_image> 壳），与 promptHash 输入一致。 */
+  /** 此次生成实际使用的 tag（含 <bbi_image> 壳和当时的人物词）。 */
   prompt: string;
+  /** 档案刷新后提示词可不同于正文。仍按原槽位归档、翻页和删除。 */
+  sourceHash?: string;
   /** 本次生成种子；第四步种子策略落地前固定 null。 */
   seed: number | null;
   status: 'ready' | 'error';
@@ -450,6 +452,7 @@ export async function saveImageResult(
   seed: number,
   result: ComfyImageResult,
   meta?: GenerationMeta,
+  sentTag = tag,
 ): Promise<BbiImageEntry> {
   const ctx = getContext();
   if (!ctx?.saveChat) throw new Error('SillyTavern 上下文不可用');
@@ -462,7 +465,7 @@ export async function saveImageResult(
     characterName,
     swipeId,
     hash,
-    tag,
+    sentTag,
     seed,
     result,
     meta,
@@ -471,7 +474,8 @@ export async function saveImageResult(
   const entry: BbiImageEntry = {
     generationId: genId,
     path,
-    prompt: tag,
+    prompt: sentTag,
+    ...(sentTag !== tag ? { sourceHash: hash } : {}),
     // 本次生成实际使用的种子（调用方生成后传入；-1 不在支持范围）
     seed,
     status: 'ready',

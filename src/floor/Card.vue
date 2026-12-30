@@ -9,6 +9,7 @@ import Icon from '@/components/Icon.vue';
 import { confirmDialog } from '@/components/confirm';
 import { backendStatus, decideSeed, generateImage, tagBlockReason } from '@/generate';
 import { consumeAutoGenerate, shouldAutoGenerate } from '@/floor/autoGenerate';
+import { floorCharacters } from '@/floor/characterPrompts';
 import { isCollapsed, setCollapsed } from '@/floor/collapseState';
 import { imageDownloadFileName, saveImageFile } from '@/floor/download';
 import {
@@ -40,7 +41,7 @@ import { activeComfyPreset, activeNaiPlan, activeOrientationLock, imageDisplayMa
 import { beginImage, failImage, finishImage, safeHistory } from '@/state/history';
 import { copyText } from '@/st/clipboard';
 import { getContext } from '@/st/context';
-import { formatPromptText } from '@/st/imageTagRegex';
+import { formatPromptText, parseImageTagContent, serializeImageTag } from '@/st/imageTagRegex';
 
 /**
  * 楼层生图卡片(DESIGN-FLOOR-UI.md §8)。
@@ -222,23 +223,26 @@ const effectiveSize = computed(() => effectiveOrientation(activeOrientationLock(
 const displayMaxHeight = computed(() => imageDisplayMaxHeight(settings.ui.imageDisplaySize));
 
 const current = computed(() => liveHistory.value[index.value] ?? null);
-/** 提示词全文:复制、灯箱、展开区共用。口径与图库同源(st/imageTagRegex.ts)。 */
-const promptText = computed(() =>
-  formatPromptText({
-    tag: props.prompt,
-    nl: props.nl,
-    negative: props.negative,
-    characters: props.characters,
-    kind: props.kind,
-    layout: props.layout,
-  }),
-);
+function charactersForDraw() {
+  return props.characters.length && backendStatus().supportsCharacters
+    ? floorCharacters(props.characters, props.chatId, props.messageId, props.swipeId)
+    : props.characters;
+}
 /**
  * 当前展示的结果。**刻意不看运行态**:生成失败/重绘中都该继续显示上一张图,
  * 否则「有图 → 点重绘 → 失败」会让图凭空消失(只剩一行报错),看着像把图弄丢了。
  */
 const shownEntry = computed(() => (liveHistory.value.length ? current.value : liveStale.value));
 const imageSrc = computed(() => shownEntry.value?.path ?? '');
+/** 翻页、复制和灯箱展示每张图各自的发送快照。无图时展示本次待发送的提示词。 */
+const promptText = computed(() => {
+  const entry = shownEntry.value;
+  if (entry) return formatPromptText(parseImageTagContent(entry.prompt));
+  return formatPromptText({
+    tag: props.prompt, nl: props.nl, negative: props.negative,
+    characters: charactersForDraw(), kind: props.kind, layout: props.layout,
+  });
+});
 /**
  * 灯箱展示用:提示词 + 只读元信息(画师串/vibe/采样参数)。
  * 与卡片内可编辑的 `promptText` 分开 —— 元信息只读,绝不能混进可写回的 tag 文本。
@@ -323,7 +327,7 @@ async function generate(): Promise<void> {
     prompt: props.prompt,
     nl: props.nl,
     negative: props.negative,
-    characters: props.characters.map(character => ({ ...character })),
+    characters: [] as ImageCharacterPrompt[],
     size: effectiveSize.value,
     // 深拷贝:分镜在途期间本组件可能已被重水合销毁
     comic: props.kind === 'comic' && props.layout ? (JSON.parse(JSON.stringify(props.layout)) as ComicLayout) : undefined,
@@ -336,6 +340,12 @@ async function generate(): Promise<void> {
   let historyId: number | null = null;
 
   try {
+    // 统一处理首次出图、自动生成、手动重绘与失败重试。只更新任务快照，不写正文。
+    const cast = charactersForDraw();
+    job.characters = cast.map(character => ({ ...character }));
+    const sentTag = cast === props.characters ? job.tag : serializeImageTag({
+      tag: job.prompt, nl: job.nl, negative: job.negative, characters: job.characters, size: props.size,
+    });
     // 发起时就确定种子(NAI 方案种子 > 0 时用固定值;否则随机),随结果落盘进 extra
     // (entry.seed),历史翻页可查/可复用。口径在 generate.ts,与公开接口同源。
     const seed = decideSeed(settings.defaultBackend);
@@ -372,7 +382,7 @@ async function generate(): Promise<void> {
     }
     // 落盘:图片进 ST 文件系统 + extra 写指针。成功后重水合,
     // 卡片从 extra 恢复为 ready(blob/dataURL 生命周期随之结束)。
-    await saveImageResult(job.messageId, job.swipeId, job.seq, job.tag, seed, result, meta);
+    await saveImageResult(job.messageId, job.swipeId, job.seq, job.tag, seed, result, meta, sentTag);
     result.revoke();
     if (historyId !== null) safeHistory(() => finishImage(historyId!));
     // 先清运行态再重水合:重水合会重建本组件,清完才不会带着 generating 复活
@@ -491,7 +501,7 @@ async function removeEntry(
   });
   if (!ok) return;
   // stale 的图存在别的 hash 桶里,删除要用它自己的 promptHash,不能用当前 tag 的
-  const bucketHash = promptHash(target.prompt);
+  const bucketHash = target.sourceHash ?? promptHash(target.prompt);
   const removed = await deleteImageResult(
     at.messageId,
     at.swipeId,
@@ -684,7 +694,7 @@ onMounted(() => {
             <Icon name="edit" :size="15" />
           </button>
           <button
-            v-if="promptText"
+            v-if="shownEntry || prompt || nl || characters.length || kind === 'comic'"
             class="bbi-fab"
             :class="{ 'bbi-fab--on': promptOpen }"
             type="button"

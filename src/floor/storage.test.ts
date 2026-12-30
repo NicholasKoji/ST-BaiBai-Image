@@ -386,7 +386,7 @@ describe('saveImageResult', () => {
     expect(saveChat).toHaveBeenCalledTimes(1);
   });
 
-  it('persists generation meta into both the sidecar and the extra pointer', async () => {
+  it('stores the actual prompt and generation meta in the original slot and gallery sidecar', async () => {
     const message = fakeMessage();
     const tag = '<bbi_image>a</bbi_image>';
     const hash = promptHash(tag);
@@ -416,11 +416,14 @@ describe('saveImageResult', () => {
       vibes: [{ id: 'v1', name: '参考A', group: '', strength: 0.8, effectiveStrength: 0.8 }],
       params: { sampler: 'k_euler', steps: 28, cfg: 5 },
     };
-    const entry = await saveImageResult(0, 0, 0, tag, 1, result, meta);
+    const sentTag = '<bbi_image>a<characters>[{"name":"A","tag":"oval face","nl":""}]</characters></bbi_image>';
+    const entry = await saveImageResult(0, 0, 0, tag, 1, result, meta, sentTag);
 
     // extra 指针：图库当前聊天的快速通道直接读这里
     expect(entry.meta).toEqual(meta);
-    expect(readStore(message)?.['0']?.[hash]?.[0]?.meta).toEqual(meta);
+    expect(historyEntries(readStore(message), 0, hash, 0)).toMatchObject([
+      { prompt: sentTag, sourceHash: hash, meta },
+    ]);
 
     // 侧写 json：跨聊天浏览时提示词/元信息的唯一来源
     const [, sidecarInit] = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
@@ -428,7 +431,7 @@ describe('saveImageResult', () => {
     const sidecar = JSON.parse(
       new TextDecoder().decode(Uint8Array.from(atob(sidecarBody.data), c => c.charCodeAt(0))),
     );
-    expect(sidecar).toMatchObject({ v: 2, meta });
+    expect(sidecar).toMatchObject({ v: 2, prompt: sentTag, meta });
   });
 
   it('keeps the image when the sidecar upload fails', async () => {

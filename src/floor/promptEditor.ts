@@ -341,7 +341,7 @@ export function openPromptEditor(options: PromptEditorOptions): void {
     render(
       h(PromptEditor, {
         content,
-        floor: options.at.messageId, chatId: options.at.chatId,
+        floor: options.at.messageId, chatId: options.at.chatId, swipeId: options.at.swipeId,
         historyCount: options.historyCount,
         configured: options.configured,
         blockedReason: options.blockedReason ?? '',
